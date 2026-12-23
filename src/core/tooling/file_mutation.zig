@@ -1629,6 +1629,33 @@ fn applyOneEdit(
             }
         }
     }
+    // Conversely, an old_string sent with `\r\n` against an LF file should
+    // match once its `\r\n` are normalized to `\n`.
+    var lf_old: ?[]u8 = null;
+    defer if (lf_old) |text| alloc.free(text);
+    var lf_new: ?[]u8 = null;
+    defer if (lf_new) |text| alloc.free(text);
+    if (occurrence_count == 0 and std.mem.find(u8, old_string, "\r\n") != null) {
+        lf_old = try withLfLineEnds(alloc, old_string);
+        if (lf_old) |converted| {
+            const lf_count = countOccurrences(before, converted);
+            if (lf_count > 0) {
+                lf_new = try withLfLineEnds(alloc, new_string);
+                old_string = converted;
+                new_string = lf_new orelse new_string;
+                occurrence_count = lf_count;
+            }
+        }
+    }
+    // When exact matching finds nothing on a single-edit call, fall back to a
+    // unique line-level match ignoring trailing spaces, then (for non-trivial
+    // snippets) ignoring leading indentation while preserving the file's
+    // original indentation and line endings.
+    if (occurrence_count == 0 and !replace_all) {
+        if (try applyUniqueFlexibleLineEdit(alloc, before, old_string, new_string)) |result| {
+            return result;
+        }
+    }
     if (replace_all) {
         if (occurrence_count == 0) {
             return .{ .semantic_failure = try matchFailureMessage(alloc, failure_detail, before, old_string, 0) };
@@ -1723,6 +1750,165 @@ fn derivePostimage(
             break :blk try applyOneEdit(alloc, before, edit.old_string, edit.new_string, edit.replace_all, failure_detail);
         },
     };
+}
+
+/// `text` with each `\r\n` written as `\n`, or null when it has none.
+fn withLfLineEnds(alloc: Allocator, text: []const u8) error{OutOfMemory}!?[]u8 {
+    var crlfs: usize = 0;
+    for (text, 0..) |byte, index| {
+        if (byte == '\r' and index + 1 < text.len and text[index + 1] == '\n') crlfs += 1;
+    }
+    if (crlfs == 0) return null;
+    const out = try alloc.alloc(u8, text.len - crlfs);
+    var at: usize = 0;
+    for (text, 0..) |byte, index| {
+        if (byte == '\r' and index + 1 < text.len and text[index + 1] == '\n') continue;
+        out[at] = byte;
+        at += 1;
+    }
+    return out;
+}
+
+const EditLineSpan = struct {
+    start: usize,
+    content_end: usize,
+    end: usize,
+};
+
+fn splitLineSpans(alloc: Allocator, text: []const u8) error{OutOfMemory}![]EditLineSpan {
+    var spans: std.ArrayList(EditLineSpan) = .empty;
+    errdefer spans.deinit(alloc);
+    var i: usize = 0;
+    while (i < text.len) {
+        const start = i;
+        while (i < text.len and text[i] != '\n') : (i += 1) {}
+        const content_end = if (i > start and text[i - 1] == '\r') i - 1 else i;
+        if (i < text.len and text[i] == '\n') i += 1;
+        try spans.append(alloc, .{ .start = start, .content_end = content_end, .end = i });
+    }
+    return spans.toOwnedSlice(alloc);
+}
+
+fn leadingWhitespace(line: []const u8) []const u8 {
+    var i: usize = 0;
+    while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
+    return line[0..i];
+}
+
+fn applyUniqueFlexibleLineEdit(
+    alloc: Allocator,
+    before: []const u8,
+    old_string: []const u8,
+    new_string: []const u8,
+) error{OutOfMemory}!?PostimageResult {
+    const file_lines = try splitLineSpans(alloc, before);
+    defer alloc.free(file_lines);
+    const old_lines = try splitLineSpans(alloc, old_string);
+    defer alloc.free(old_lines);
+    if (old_lines.len == 0 or old_lines.len > file_lines.len) return null;
+
+    var non_empty: usize = 0;
+    var non_ws_bytes: usize = 0;
+    for (old_lines) |ol| {
+        const t = std.mem.trim(u8, old_string[ol.start..ol.content_end], " \t");
+        if (t.len > 0) {
+            non_empty += 1;
+            non_ws_bytes += t.len;
+        }
+    }
+    if (non_empty == 0) return null;
+
+    // Pass 1: exact leading whitespace, ignoring trailing spaces/CR.
+    // Pass 2: ignoring leading and trailing whitespace (non-trivial snippets only).
+    var matched_idx: ?usize = null;
+    var used_indent_match = false;
+    inline for (.{ false, true }) |trim_both| {
+        if (matched_idx == null and (!trim_both or non_empty >= 2 or non_ws_bytes >= 8)) {
+            var count: usize = 0;
+            var hit: usize = 0;
+            const limit = file_lines.len - old_lines.len + 1;
+            for (0..limit) |start_line| {
+                var all_match = true;
+                for (old_lines, 0..) |ol, offset| {
+                    const fl = file_lines[start_line + offset];
+                    const a = before[fl.start..fl.content_end];
+                    const b = old_string[ol.start..ol.content_end];
+                    const eq = if (trim_both)
+                        std.mem.eql(u8, std.mem.trim(u8, a, " \t"), std.mem.trim(u8, b, " \t"))
+                    else
+                        std.mem.eql(u8, std.mem.trimEnd(u8, a, " \t"), std.mem.trimEnd(u8, b, " \t"));
+                    if (!eq) {
+                        all_match = false;
+                        break;
+                    }
+                }
+                if (all_match) {
+                    count += 1;
+                    hit = start_line;
+                    if (count > 1) break;
+                }
+            }
+            if (count == 1) {
+                matched_idx = hit;
+                used_indent_match = trim_both;
+            }
+        }
+    }
+
+    const start_line = matched_idx orelse return null;
+    const end_line = start_line + old_lines.len - 1;
+    const old_had_trailing_nl = old_string.len > 0 and old_string[old_string.len - 1] == '\n';
+    const match_start = file_lines[start_line].start;
+    const match_end = if (old_had_trailing_nl) file_lines[end_line].end else file_lines[end_line].content_end;
+
+    // Determine indentation adjustment when Pass 2 matched.
+    var file_indent: []const u8 = "";
+    var old_indent: []const u8 = "";
+    if (used_indent_match) {
+        for (old_lines, 0..) |ol, offset| {
+            const b = old_string[ol.start..ol.content_end];
+            if (std.mem.trim(u8, b, " \t").len > 0) {
+                const fl = file_lines[start_line + offset];
+                file_indent = leadingWhitespace(before[fl.start..fl.content_end]);
+                old_indent = leadingWhitespace(b);
+                break;
+            }
+        }
+    }
+
+    const use_crlf = usesCrlfOnly(before);
+    const eol: []const u8 = if (use_crlf) "\r\n" else "\n";
+    var replacement: std.ArrayList(u8) = .empty;
+    defer replacement.deinit(alloc);
+
+    if (new_string.len > 0) {
+        const new_lines = try splitLineSpans(alloc, new_string);
+        defer alloc.free(new_lines);
+        const new_had_trailing_nl = new_string[new_string.len - 1] == '\n';
+        for (new_lines, 0..) |nl, idx| {
+            const raw_line = new_string[nl.start..nl.content_end];
+            if (used_indent_match and !std.mem.eql(u8, file_indent, old_indent) and std.mem.trim(u8, raw_line, " \t").len > 0) {
+                const rest = if (std.mem.startsWith(u8, raw_line, old_indent)) raw_line[old_indent.len..] else raw_line;
+                try replacement.appendSlice(alloc, file_indent);
+                try replacement.appendSlice(alloc, rest);
+            } else {
+                try replacement.appendSlice(alloc, raw_line);
+            }
+            if (idx + 1 < new_lines.len or new_had_trailing_nl) {
+                try replacement.appendSlice(alloc, eol);
+            }
+        }
+    }
+
+    const after_len = std.math.add(usize, match_start, replacement.items.len) catch return .{ .semantic_failure = edited_file_too_large_message };
+    const total_len = std.math.add(usize, after_len, before.len - match_end) catch return .{ .semantic_failure = edited_file_too_large_message };
+    if (total_len > max_content_bytes) return .{ .semantic_failure = edited_file_too_large_message };
+
+    const after = try alloc.alloc(u8, total_len);
+    @memcpy(after[0..match_start], before[0..match_start]);
+    @memcpy(after[match_start .. match_start + replacement.items.len], replacement.items);
+    @memcpy(after[match_start + replacement.items.len ..], before[match_end..]);
+    return .{ .content = after };
 }
 
 /// Whether `content` has line ends and every one is `\r\n`.

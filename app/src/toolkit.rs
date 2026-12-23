@@ -62,6 +62,9 @@ pub fn menu(cwd: &str) -> String {
     let mut menu = String::from("\n\n# App tools\nRun these with app_tools. * is needed, [] is a list.");
     let mut add = |name: &str, args: &str, does: &str| menu.push_str(&format!("\n{name}({args}): {does}"));
     for (name, args, does) in MENU {
+        if *name == "icloud_files" && !cfg!(target_os = "macos") {
+            continue;
+        }
         add(name, args, does);
     }
     if crate::ios_sim::available() {
@@ -141,7 +144,10 @@ pub fn run(name: &str, a: &Value, cwd: &str) -> Result<String, String> {
 // Shared helpers.
 
 fn resolve(cwd: &str, p: &str) -> PathBuf {
-    let p = match p.strip_prefix("~/") { Some(rest) => dirs::home_dir().unwrap_or_default().join(rest), None => PathBuf::from(p) };
+    let p = match p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) {
+        Some(rest) => dirs::home_dir().unwrap_or_default().join(rest),
+        None => PathBuf::from(p),
+    };
     if p.is_absolute() { p } else { Path::new(cwd).join(p) }
 }
 
@@ -547,14 +553,32 @@ fn port_check(port: u16) -> Result<String, String> {
     if !open { return Ok(format!("Port {port} is free: nothing answers on this computer.")) }
     let here = Path::new(".");
     let who = if cfg!(windows) {
-        cmd("netstat", &["-ano", "-p", "TCP"], here).unwrap_or_default().lines().find(|l| l.contains("LISTENING") && l.split_whitespace().nth(1).is_some_and(|a| a.ends_with(&format!(":{port}")))).and_then(|l| l.split_whitespace().last().map(|p| format!("process {p}")))
+        cmd("netstat", &["-ano", "-p", "TCP"], here)
+            .unwrap_or_default()
+            .lines()
+            .find(|l| l.contains("LISTENING") && l.split_whitespace().nth(1).is_some_and(|a| a.ends_with(&format!(":{port}"))))
+            .and_then(|l| l.split_whitespace().last().map(str::to_string))
+            .map(|pid| {
+                let name = cmd("tasklist", &["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"], here)
+                    .and_then(|t| t.lines().next().and_then(|l| l.split(',').next()).map(|s| s.trim_matches('"').to_string()))
+                    .filter(|s| !s.is_empty() && !s.starts_with("INFO:"));
+                match name {
+                    Some(n) => format!("{n} (process {pid})"),
+                    None => format!("process {pid}"),
+                }
+            })
     } else {
-        cmd("lsof", &["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpc"], here).map(|t| {
-            let field = |c: char| t.lines().find_map(|l| l.strip_prefix(c)).unwrap_or("?").to_string();
-            let pid = field('p');
-            let full = cmd("ps", &["-o", "command=", "-p", &pid], here).unwrap_or_default();
-            format!("{} (process {pid}): {}", field('c'), clip(&full, 160))
-        })
+        cmd("lsof", &["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpc"], here)
+            .map(|t| {
+                let field = |c: char| t.lines().find_map(|l| l.strip_prefix(c)).unwrap_or("?").to_string();
+                let pid = field('p');
+                let full = cmd("ps", &["-o", "command=", "-p", &pid], here).unwrap_or_default();
+                format!("{} (process {pid}): {}", field('c'), clip(&full, 160))
+            })
+            .or_else(|| {
+                cmd("ss", &["-tlnp", &format!("sport = :{port}")], here)
+                    .and_then(|t| t.lines().skip(1).find(|l| !l.trim().is_empty()).map(|l| clip(l, 160)))
+            })
     };
     Ok(format!("Port {port} is in use by {}.", who.unwrap_or_else(|| "a program this account cannot see".into())))
 }
