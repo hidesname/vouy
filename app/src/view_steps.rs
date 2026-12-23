@@ -407,31 +407,58 @@ pub(crate) fn pulse() -> f32 {
     (s / 1.6 * std::f32::consts::TAU).sin() * 0.5 + 0.5
 }
 
+/// The official language icon and color for a file path, if recognized.
+pub(crate) fn lang_icon(path: &str, t: &Theme) -> Option<(&'static str, Hsla)> {
+    let name = base(path).to_lowercase();
+    let rgb = |d: u32, l: u32| -> Hsla { gpui::rgb(if t.is_dark() { d } else { l }).into() };
+    if name == "dockerfile" || name.starts_with("dockerfile.") {
+        return Some(("langs/docker", rgb(0x52b7ff, 0x1d63ed)));
+    }
+    let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    let pair = match ext {
+        "tsx" | "jsx" => ("langs/react", rgb(0x61dafb, 0x087ea4)),
+        "ts" | "mts" | "cts" => ("langs/ts", rgb(0x6cb2ff, 0x3178c6)),
+        "js" | "mjs" | "cjs" => ("langs/js", rgb(0xf0d264, 0x9a7b00)),
+        "rs" => ("langs/rs", rgb(0xf0986a, 0xb04a16)),
+        "py" | "pyi" => ("langs/py", rgb(0x7fb8e8, 0x306998)),
+        "go" => ("langs/go", rgb(0x6fd3e3, 0x007d9c)),
+        "zig" | "zon" => ("langs/zig", rgb(0xf2b25c, 0xa86400)),
+        "swift" => ("langs/swift", rgb(0xff9470, 0xd0441c)),
+        "html" | "htm" => ("langs/html", rgb(0xf59a7a, 0xc84b20)),
+        "css" | "scss" | "less" => ("langs/css", rgb(0x8fb4ff, 0x3558c8)),
+        "vue" => ("langs/vue", rgb(0x6ad69e, 0x2c8a5b)),
+        "svelte" => ("langs/svelte", rgb(0xff7e57, 0xcc3800)),
+        "json" | "jsonc" => ("langs/json", rgb(0xd5c08a, 0x7a5c10)),
+        "yaml" | "yml" => ("langs/yaml", rgb(0xe58a8a, 0xa63a3a)),
+        "toml" => ("langs/toml", rgb(0xc8a484, 0x7c5534)),
+        "md" | "mdx" => ("langs/md", rgb(0xb6bcc6, 0x59616e)),
+        "sh" | "bash" | "zsh" | "fish" | "ps1" => ("langs/sh", rgb(0x86cfa0, 0x257547)),
+        "sql" | "db" | "sqlite" => ("langs/sql", rgb(0x9ad0c2, 0x23705d)),
+        "c" | "h" => ("langs/c", rgb(0x8cb4e8, 0x2b5797)),
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" => ("langs/cpp", rgb(0x7aa4e8, 0x00599c)),
+        "kt" | "kts" => ("langs/kt", rgb(0xb08cf5, 0x6b3fd8)),
+        "rb" => ("langs/rb", rgb(0xee7b7b, 0xb02222)),
+        "php" => ("langs/php", rgb(0xa3a8df, 0x59609e)),
+        "dart" => ("langs/dart", rgb(0x5ec8f2, 0x0175c2)),
+        "lua" => ("langs/lua", rgb(0x7c9cf2, 0x1a3a9c)),
+        _ => return None,
+    };
+    Some(pair)
+}
+
 /// The mark of a kind of file: its language icon in its own color, with no box behind it.
 pub(crate) fn file_mark(path: &str, size: f32, t: &Theme) -> AnyElement {
+    if let Some((svg_name, color)) = lang_icon(path, t) {
+        return icon(svg_name, size, color).into_any_element();
+    }
     let name = base(path).to_lowercase();
     let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-    let rgb = |d: u32, l: u32| -> Hsla { gpui::rgb(if t.is_dark() { d } else { l }).into() };
-    let (svg_name, color) = match ext {
-        "ts" | "tsx" | "mts" => ("langs/ts", rgb(0x6cb2ff, 0x1d63d8)),
-        "js" | "jsx" | "mjs" | "cjs" => ("langs/js", rgb(0xf0d264, 0x8a6a00)),
-        "rs" => ("langs/rs", rgb(0xf0986a, 0xb04a16)),
-        "py" => ("langs/py", rgb(0x7fb8e8, 0x2b6299)),
-        "go" => ("langs/go", rgb(0x6fd3e3, 0x0b7285)),
-        "zig" | "zon" => ("langs/zig", rgb(0xf2b25c, 0x9a5b00)),
-        "swift" => ("langs/swift", rgb(0xff9470, 0xc03c14)),
-        "html" | "htm" | "xml" | "vue" | "svelte" => ("langs/html", rgb(0xf59a7a, 0xb8431c)),
-        "css" | "scss" | "less" => ("langs/css", rgb(0x8fb4ff, 0x3558c8)),
-        "json" | "jsonc" | "toml" | "yaml" | "yml" | "lock" => ("langs/json", rgb(0xd5c08a, 0x7a5c10)),
-        "md" | "mdx" | "txt" => ("langs/md", rgb(0xb6bcc6, 0x59616e)),
-        "sh" | "bash" | "zsh" | "ps1" => ("langs/sh", rgb(0x86cfa0, 0x257547)),
-        "sql" | "db" | "sqlite" => ("langs/sql", rgb(0x9ad0c2, 0x23705d)),
-        "csv" | "xlsx" | "tsv" => return icon("st-sheet", size, t.soft).into_any_element(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "ico" => return icon("image", size, t.soft).into_any_element(),
-        "pdf" | "docx" | "pptx" => return icon("st-doc", size, t.soft).into_any_element(),
-        _ => return icon("file", size, t.muted).into_any_element(),
-    };
-    icon(svg_name, size, color).into_any_element()
+    match ext {
+        "csv" | "xlsx" | "tsv" => icon("st-sheet", size, t.soft).into_any_element(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "ico" => icon("image", size, t.soft).into_any_element(),
+        "pdf" | "docx" | "pptx" => icon("st-doc", size, t.soft).into_any_element(),
+        _ => icon("file", size, t.muted).into_any_element(),
+    }
 }
 
 /// A site's own icon. Many are drawn for a white page, so they get one.

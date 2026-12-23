@@ -460,9 +460,10 @@ pub fn is_picture(path: &str) -> bool {
     matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "icns" | "svg" | "avif" | "heic" | "tiff")
 }
 
-/// Files as a tree. Folders in `closed` are shut, groups in `opened` are not. A
-/// folder that only holds a folder shares its line.
-pub fn tree(files: &[FileChange], shown: &[usize], closed: &HashSet<String>, opened: &HashSet<String>) -> Vec<Node> {
+/// Files as a tree. Folders and groups stay shut until they are in `opened`
+/// (or `expand_all` is set, such as during search). A folder that only holds a
+/// folder shares its line.
+pub fn tree(files: &[FileChange], shown: &[usize], expand_all: bool, opened: &HashSet<String>) -> Vec<Node> {
     let mut root = Dir::default();
     for &i in shown {
         let mut at = &mut root;
@@ -474,11 +475,11 @@ pub fn tree(files: &[FileChange], shown: &[usize], closed: &HashSet<String>, ope
         at.files.push(i);
     }
     let mut out = vec![];
-    walk(&root, "", 0, files, closed, opened, &mut out);
+    walk(&root, "", 0, files, expand_all, opened, &mut out);
     out
 }
 
-fn walk(dir: &Dir, path: &str, depth: usize, files: &[FileChange], closed: &HashSet<String>, opened: &HashSet<String>, out: &mut Vec<Node>) {
+fn walk(dir: &Dir, path: &str, depth: usize, files: &[FileChange], expand_all: bool, opened: &HashSet<String>, out: &mut Vec<Node>) {
     for (name, sub) in &dir.dirs {
         let mut name = name.clone();
         let mut at = sub;
@@ -489,10 +490,10 @@ fn walk(dir: &Dir, path: &str, depth: usize, files: &[FileChange], closed: &Hash
         let full = if path.is_empty() { name.clone() } else { format!("{path}/{name}") };
         let mut inside = vec![];
         at.all(&mut inside);
-        let open = !closed.contains(&full);
+        let open = expand_all || opened.contains(&full);
         out.push(Node::Folder { path: full.clone(), name, depth, files: inside, open });
         if open {
-            walk(at, &full, depth + 1, files, closed, opened, out);
+            walk(at, &full, depth + 1, files, expand_all, opened, out);
         }
     }
     let mut sorts: BTreeMap<(Kind, bool), Vec<usize>> = BTreeMap::new();
@@ -537,22 +538,23 @@ mod tests {
         files.push(file("app/assets/companion/readme.md", Kind::Changed));
         files.push(file("CHANGELOG.md", Kind::Changed));
         let all: Vec<usize> = (0..files.len()).collect();
-        let rows = tree(&files, &all, &HashSet::new(), &HashSet::new());
+        let rows = tree(&files, &all, true, &HashSet::new());
         assert_eq!(rows.len(), 4);
         assert!(matches!(&rows[0], Node::Folder { name, depth: 0, files, open: true, .. } if name == "app/assets/companion" && files.len() == 81));
         assert_eq!(rows[1], Node::File { file: 80, depth: 1 });
         let Node::Group { key, pictures: true, kind: Kind::Deleted, files: list, open: false, .. } = &rows[2] else { panic!("{:?}", rows[2]) };
         assert_eq!(list.len(), 80);
         assert_eq!(rows[3], Node::File { file: 81, depth: 0 });
-        assert_eq!(tree(&files, &all, &HashSet::new(), &HashSet::from([key.clone()])).len(), 84);
-        assert_eq!(tree(&files, &all, &HashSet::from(["app/assets/companion".to_string()]), &HashSet::new()).len(), 2);
-        assert!(tree(&files, &[], &HashSet::new(), &HashSet::new()).is_empty());
+        assert_eq!(tree(&files, &all, true, &HashSet::from([key.clone()])).len(), 84);
+        // Closed by default when expand_all is false.
+        assert_eq!(tree(&files, &all, false, &HashSet::new()).len(), 2);
+        assert!(tree(&files, &[], false, &HashSet::new()).is_empty());
     }
 
     #[test]
     fn folders_split_where_they_branch() {
         let files = [file("a/b/one.rs", Kind::Changed), file("a/c/two.rs", Kind::Added), file("a/c/d/three.rs", Kind::Added)];
-        let names: Vec<String> = tree(&files, &[0, 1, 2], &HashSet::new(), &HashSet::new())
+        let names: Vec<String> = tree(&files, &[0, 1, 2], true, &HashSet::new())
             .into_iter()
             .map(|n| match n {
                 Node::Folder { name, depth, .. } => format!("{depth}{name}"),
@@ -568,7 +570,7 @@ mod tests {
         let files: Vec<FileChange> = (0..5000).map(|i| file(&format!("src/m{}/f{i}.rs", i % 70), Kind::Changed)).collect();
         let all: Vec<usize> = (0..files.len()).collect();
         let at = std::time::Instant::now();
-        assert_eq!(tree(&files, &all, &HashSet::new(), &HashSet::new()).len(), 5071);
+        assert_eq!(tree(&files, &all, true, &HashSet::new()).len(), 5071);
         assert!(at.elapsed().as_millis() < 500);
     }
 

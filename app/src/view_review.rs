@@ -145,22 +145,22 @@ fn colored(raw: Vec<review::Raw>, path: &str, t: &Theme) -> Diff {
 
 /// The icon and tint of a file by what it holds.
 pub fn file_look(path: &str, t: &Theme) -> (&'static str, Hsla) {
+    if let Some(pair) = crate::view_steps::lang_icon(path, t) {
+        return pair;
+    }
     let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
     let ext = name.rsplit('.').next().unwrap_or_default();
     if review::is_picture(&name) {
         return ("image", t.step_think);
     }
     match ext {
-        "json" | "yaml" | "yml" | "toml" | "xml" | "plist" => ("braces", t.step_edit),
+        "xml" | "plist" => ("braces", t.step_edit),
         "lock" => ("lock", t.muted),
-        "md" | "mdx" | "txt" | "rst" => ("book", t.step_read),
-        "html" | "css" | "scss" | "less" => ("palette", t.step_think),
-        "sh" | "zsh" | "bash" | "ps1" | "bat" | "fish" => ("terminal", t.step_run),
-        "sql" | "db" | "sqlite" => ("database", t.step_run),
+        "txt" | "rst" => ("book", t.step_read),
+        "bat" => ("terminal", t.step_run),
         "csv" | "xlsx" | "xls" => ("st-sheet", t.step_run),
         "mp3" | "wav" | "ogg" | "flac" | "m4a" => ("music", t.step_agent),
         "mp4" | "mov" | "webm" | "mkv" => ("film", t.step_agent),
-        "rs" | "zig" | "c" | "h" | "cpp" | "go" | "swift" | "kt" | "java" | "py" | "rb" | "php" | "cs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "vue" | "svelte" | "lua" | "dart" => ("code", t.step_web),
         _ => ("file", t.muted),
     }
 }
@@ -321,9 +321,8 @@ impl VouyApp {
         let r = &mut self.side.review;
         let q = r.search.read(cx).text().trim().to_lowercase();
         let shown: Vec<usize> = r.repo.files.iter().enumerate().filter(|(_, f)| r.filter.is_none_or(|k| sort_of(f.kind) == k) && (q.is_empty() || f.path.to_lowercase().contains(&q))).map(|(i, _)| i).collect();
-        let none = HashSet::new();
-        // A search looks inside closed folders too.
-        let nodes = review::tree(&r.repo.files, &shown, if q.is_empty() { &r.closed } else { &none }, &r.opened);
+        // Folders stay closed by default; a search opens matching folders.
+        let nodes = review::tree(&r.repo.files, &shown, !q.is_empty(), &r.opened);
         let two = r.two && r.wide;
         let mut lines = Vec::with_capacity(nodes.len());
         for n in nodes {
@@ -375,7 +374,7 @@ impl VouyApp {
             }
         };
         match node {
-            Node::Folder { path, .. } => flip(&mut r.closed, path),
+            Node::Folder { path, .. } => flip(&mut r.opened, path),
             Node::Group { key, .. } => flip(&mut r.opened, key),
             Node::File { file, .. } => {
                 let Some(f) = r.repo.files.get(*file).cloned() else { return };
