@@ -25,6 +25,7 @@ struct Call {
 }
 
 pub struct Reader {
+    cli: Cli,
     model: String,
     effort: Option<String>,
     access: Option<Access>,
@@ -83,8 +84,9 @@ fn diffs(content: &Value) -> Vec<Value> {
 }
 
 impl Reader {
-    pub fn new(model: &str, effort: Option<String>, access: Option<Access>, folder: &str) -> Self {
+    pub fn new(cli: Cli, model: &str, effort: Option<String>, access: Option<Access>, folder: &str) -> Self {
         Self {
+            cli,
             model: model.into(),
             effort,
             access,
@@ -173,11 +175,20 @@ impl Reader {
     fn reply(&mut self, v: &Value, out: &mut Vec<Event>) {
         let id = v["id"].as_u64().unwrap_or(0);
         if let Some(e) = v.get("error").filter(|e| !e.is_null()) {
+            // Some ACP servers don't expose every mode name; still send the prompt.
+            if id == MODE && self.cli == Cli::OpenCode {
+                if let Some(content) = self.first.take() {
+                    out.push(Event::Step(json!({"sessionUpdate": "cli_info", "name": self.cli.label(), "model": self.model})));
+                    let send = self.send(content);
+                    out.push(Event::Send(send));
+                }
+                return;
+            }
             // The effort is a wish. A model without levels refuses it.
             if id != EFFORT {
                 let kind = if id == MODEL { "model_not_found" } else { "" };
                 let detail = e["data"].as_str().or_else(|| e["data"]["details"].as_str()).unwrap_or("");
-                out.push(Event::Failed(explain(Cli::Agy, &self.model, kind, &format!("{} {detail}", e["message"].as_str().unwrap_or("")))));
+                out.push(Event::Failed(explain(self.cli, &self.model, kind, &format!("{} {detail}", e["message"].as_str().unwrap_or("")))));
             }
             return;
         }
@@ -195,14 +206,14 @@ impl Reader {
             }
             MODE => {
                 if let Some(content) = self.first.take() {
-                    out.push(Event::Step(json!({"sessionUpdate": "cli_info", "name": Cli::Agy.label(), "model": self.model})));
+                    out.push(Event::Step(json!({"sessionUpdate": "cli_info", "name": self.cli.label(), "model": self.model})));
                     let send = self.send(content);
                     out.push(Event::Send(send));
                 }
             }
             _ if id == self.prompt => {
                 self.words.total = usage(&v["result"]["usage"]).or(self.words.total);
-                self.words.finish(Cli::Agy, &self.model, "", self.refused, out);
+                self.words.finish(self.cli, &self.model, "", self.refused, out);
             }
             _ => {}
         }

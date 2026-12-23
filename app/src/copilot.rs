@@ -61,6 +61,14 @@ fn cache_path() -> std::path::PathBuf {
     crate::config::dir().join("copilot-token.json")
 }
 
+fn print_json(token: &str, expires_at: Option<u64>) {
+    let mut out = serde_json::json!({"token": token});
+    if let Some(exp) = expires_at.filter(|&e| e > 0) {
+        out["expires_at"] = serde_json::json!(exp);
+    }
+    println!("{out}");
+}
+
 pub fn print_token() -> i32 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     if let Ok(text) = std::fs::read_to_string(cache_path())
@@ -68,7 +76,7 @@ pub fn print_token() -> i32 {
         && v["expires_at"].as_u64().unwrap_or(0) > now + 120
         && let Some(t) = v["token"].as_str()
     {
-        println!("{t}");
+        print_json(t, v["expires_at"].as_u64());
         return 0;
     }
     let keys = crate::config::keys();
@@ -79,7 +87,7 @@ pub fn print_token() -> i32 {
     match curl(&["-H", "@-", "https://api.github.com/copilot_internal/v2/token"], &format!("Authorization: token {gh}\n")) {
         Ok(v) if v["token"].is_string() => {
             let _ = crate::config::write_private(&cache_path(), &serde_json::json!({"token": v["token"], "expires_at": v["expires_at"]}));
-            println!("{}", v["token"].as_str().unwrap_or_default());
+            print_json(v["token"].as_str().unwrap_or_default(), v["expires_at"].as_u64());
             0
         }
         Ok(v) => {

@@ -784,6 +784,30 @@ impl VouyApp {
                         if crate::apple_fm::use_available_default() {
                             app.needs_provider = false;
                             app.start_draft(cx);
+                        } else if !crate::config::has_connected_provider() {
+                            cx.spawn(async move |this, cx| {
+                                let found = cx
+                                    .background_executor()
+                                    .spawn(async {
+                                        for bin in ["opencode", "claude", "agy"] {
+                                            let st = crate::integrations::check_status(bin);
+                                            if st.0 {
+                                                return Some((bin, st));
+                                            }
+                                        }
+                                        None
+                                    })
+                                    .await;
+                                if let Some((bin, st)) = found {
+                                    let _ = this.update(cx, |app, cx| {
+                                        app.prefs.cli_status.insert(bin.to_string(), st);
+                                        if !crate::config::has_connected_provider() {
+                                            app.connect_cli_provider(bin, cx);
+                                        }
+                                    });
+                                }
+                            })
+                            .detach();
                         }
                     }
                     Err(e) if app.active.is_none() => app.engine_error = Some(e),

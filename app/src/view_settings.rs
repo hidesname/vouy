@@ -749,11 +749,16 @@ impl VouyApp {
     }
 
     pub fn connect_cli_provider(&mut self, binary: &'static str, cx: &mut Context<Self>) {
-        let (name, default_model) = if binary == "agy" {
-            let first = crate::cli_bridge::agy_models().into_iter().next().map(|(id, _)| id).unwrap_or_default();
-            (crate::cli_bridge::AGY_PROVIDER, first)
-        } else {
-            (crate::cli_bridge::CLAUDE_PROVIDER, crate::cli_bridge::CLAUDE_DEFAULT_MODEL.to_string())
+        let (name, default_model) = match binary {
+            "agy" => {
+                let first = crate::cli_bridge::agy_models().into_iter().next().map(|(id, _)| id).unwrap_or_default();
+                (crate::cli_bridge::AGY_PROVIDER, first)
+            }
+            "opencode" => {
+                let first = crate::cli_bridge::opencode_models().into_iter().next().map(|(id, _)| id).unwrap_or_default();
+                (crate::cli_bridge::OPENCODE_PROVIDER, first)
+            }
+            _ => (crate::cli_bridge::CLAUDE_PROVIDER, crate::cli_bridge::CLAUDE_DEFAULT_MODEL.to_string()),
         };
         let Some(url) = crate::cli_bridge::base_url_for(name) else {
             self.engine_error = Some(tr("Local model bridge is unavailable"));
@@ -766,7 +771,9 @@ impl VouyApp {
                 self.prefs.active = active;
                 self.prefs.providers = providers;
                 self.last_config.clear();
+                self.needs_provider = false;
                 self.prefs.status = Some((true, crate::tf!("{name} connected", name = name)));
+                self.reset_draft(cx);
             }
             Err(e) => {
                 self.engine_error = Some(e);
@@ -776,10 +783,10 @@ impl VouyApp {
     }
 
     fn disconnect_cli_provider(&mut self, binary: &'static str, cx: &mut Context<Self>) {
-        let name = if binary == "agy" {
-            crate::cli_bridge::AGY_PROVIDER
-        } else {
-            crate::cli_bridge::CLAUDE_PROVIDER
+        let name = match binary {
+            "agy" => crate::cli_bridge::AGY_PROVIDER,
+            "opencode" => crate::cli_bridge::OPENCODE_PROVIDER,
+            _ => crate::cli_bridge::CLAUDE_PROVIDER,
         };
         match config::remove_provider(name) {
             Ok(()) => {
@@ -794,6 +801,33 @@ impl VouyApp {
             }
         }
         cx.notify();
+    }
+
+    fn watch_cli_login(&mut self, binary: &'static str, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            for _ in 0..60 {
+                cx.background_executor().timer(std::time::Duration::from_secs(3)).await;
+                let status = cx
+                    .background_executor()
+                    .spawn(async move {
+                        crate::cli_bridge::clear_models_cache(binary);
+                        crate::integrations::check_status(binary)
+                    })
+                    .await;
+                if status.0 {
+                    let _ = this.update(cx, |app, cx| {
+                        app.prefs.cli_status.insert(binary.to_string(), status);
+                        if matches!(binary, "claude" | "agy" | "opencode") {
+                            app.connect_cli_provider(binary, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    });
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn page_providers(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -832,6 +866,7 @@ impl VouyApp {
             let provider_id = match c.binary {
                 "claude" => Some(crate::cli_bridge::CLAUDE_PROVIDER),
                 "agy" => Some(crate::cli_bridge::AGY_PROVIDER),
+                "opencode" => Some(crate::cli_bridge::OPENCODE_PROVIDER),
                 _ => None,
             };
             let in_picker = provider_id.is_some_and(|pid| self.prefs.providers.iter().any(|p| p.name == pid));
@@ -872,7 +907,10 @@ impl VouyApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.prefs.cli_checked = false;
                         match crate::integrations::launch(command) {
-                            Ok(()) => this.prefs.status = Some((true, format!("Opened terminal for `{command}`"))),
+                            Ok(()) => {
+                                this.prefs.status = Some((true, format!("Opened terminal for `{command}`")));
+                                this.watch_cli_login(binary, cx);
+                            }
                             Err(e) => this.engine_error = Some(format!("{command}: {e}")),
                         }
                         cx.notify();
@@ -886,7 +924,10 @@ impl VouyApp {
                     .child(button(SharedString::from(format!("cli-{binary}")), tr("Connect"), false, cx).on_click(cx.listener(move |this, _, _, cx| {
                         this.prefs.cli_checked = false;
                         match crate::integrations::launch(command) {
-                            Ok(()) => this.prefs.status = Some((true, format!("Opened terminal for `{command}`"))),
+                            Ok(()) => {
+                                this.prefs.status = Some((true, format!("Opened terminal for `{command}`")));
+                                this.watch_cli_login(binary, cx);
+                            }
                             Err(e) => this.engine_error = Some(format!("{command}: {e}")),
                         }
                         cx.notify();

@@ -628,7 +628,7 @@ pub fn migrate_legacy_model() {
                 cfg["protocol"] = json!("openai-chat-completions");
                 repaired = true;
             }
-            if (name == "antigravity" || name == "claude-code")
+            if (name == "antigravity" || name == "claude-code" || name == "opencode")
                 && let Some(u) = cfg["base_url"].as_str().map(str::to_string)
                 && u.starts_with("http://127.0.0.1:")
                 && u.ends_with("/v1")
@@ -641,6 +641,19 @@ pub fn migrate_legacy_model() {
             if name != "apple" && cfg.get("fetch_models").is_none() {
                 cfg["fetch_models"] = json!(true);
                 repaired = true;
+            }
+            if let Some(hdrs) = cfg.get_mut("headers").and_then(Value::as_object_mut) {
+                let before = hdrs.len();
+                hdrs.retain(|_, v| v.is_object() && v.get("env").and_then(Value::as_str).is_some());
+                if hdrs.len() != before {
+                    repaired = true;
+                }
+                if hdrs.is_empty()
+                    && let Some(obj) = cfg.as_object_mut()
+                {
+                    obj.remove("headers");
+                    repaired = true;
+                }
             }
             let protocol = cfg["protocol"].as_str().unwrap_or("openai-chat-completions").to_string();
             let (defaults, preset_meta) = provider_model_profile(name, &protocol);

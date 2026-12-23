@@ -75,18 +75,20 @@ static SECRET: OnceLock<String> = OnceLock::new();
 
 pub const CLAUDE_PROVIDER: &str = "claude-code";
 pub const AGY_PROVIDER: &str = "antigravity";
+pub const OPENCODE_PROVIDER: &str = "opencode";
 pub const CLAUDE_DEFAULT_MODEL: &str = "sonnet";
 
 static BIN_CACHE: OnceLock<Mutex<HashMap<String, (Instant, Option<PathBuf>)>>> = OnceLock::new();
 
 #[derive(Default)]
-struct AgyModelsCache {
+struct ModelsCache {
     models: Vec<(String, String)>,
     updated_at: Option<Instant>,
     refreshing: bool,
 }
 
-static AGY_MODELS_CACHE: OnceLock<Mutex<AgyModelsCache>> = OnceLock::new();
+static AGY_MODELS_CACHE: OnceLock<Mutex<ModelsCache>> = OnceLock::new();
+static OPENCODE_MODELS_CACHE: OnceLock<Mutex<ModelsCache>> = OnceLock::new();
 
 fn cached_binary(binary: &str) -> Option<PathBuf> {
     let cache = BIN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -167,14 +169,134 @@ pub fn start() {
     });
     PORT.store(p, Ordering::Relaxed);
     // The port and the secret can differ from the saved address.
-    crate::config::refresh_bridge_urls(&[CLAUDE_PROVIDER, AGY_PROVIDER], base_url_for, answers);
-    // Warm binary & agy model caches in the background so UI/model lookups stay instant.
+    crate::config::refresh_bridge_urls(&[CLAUDE_PROVIDER, AGY_PROVIDER, OPENCODE_PROVIDER], base_url_for, answers);
+    // Warm binary & model caches in the background so UI/model lookups stay instant.
     std::thread::spawn(|| {
         let _ = cached_binary("claude");
         if cached_binary("agy").is_some() {
             let _ = agy_models();
         }
+        if cached_binary("opencode").is_some() {
+            let _ = opencode_models();
+        }
     });
+}
+
+pub fn clear_models_cache(binary: &str) {
+    if let Some(cache) = BIN_CACHE.get()
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.remove(binary);
+    }
+    let target = match binary {
+        "agy" => AGY_MODELS_CACHE.get(),
+        "opencode" => OPENCODE_MODELS_CACHE.get(),
+        _ => None,
+    };
+    if let Some(cache) = target
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.updated_at = None;
+        guard.models.clear();
+    }
+}
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.next() == Some('[') {
+                for ch in chars.by_ref() {
+                    if ch.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn parse_opencode_models_output(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let clean = strip_ansi(line);
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let token = trimmed.split_whitespace().next().unwrap_or("");
+        if let Some((provider, model)) = token.split_once('/')
+            && !provider.is_empty()
+            && !model.is_empty()
+            && provider.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            && !token.starts_with("http")
+            && !out.iter().any(|(id, _)| id == token)
+        {
+            out.push((token.to_string(), token.to_string()));
+        }
+    }
+    out
+}
+
+fn fetch_opencode_models_uncached() -> Vec<(String, String)> {
+    let Some(bin) = cached_binary("opencode") else { return vec![] };
+    let Ok(out) = crate::engine::silent_cmd(bin).arg("models").env("NO_COLOR", "1").stdin(Stdio::null()).stderr(Stdio::null()).output() else {
+        return vec![];
+    };
+    if !out.status.success() {
+        return vec![];
+    }
+    parse_opencode_models_output(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub fn opencode_models() -> Vec<(String, String)> {
+    let cache = OPENCODE_MODELS_CACHE.get_or_init(|| Mutex::new(ModelsCache::default()));
+    let (should_sync, should_bg, snapshot) = {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.updated_at {
+            Some(ts) if ts.elapsed() < CACHE_TTL => return guard.models.clone(),
+            Some(_) => {
+                let bg = !guard.refreshing;
+                if bg {
+                    guard.refreshing = true;
+                }
+                (false, bg, guard.models.clone())
+            }
+            None => {
+                if guard.refreshing {
+                    return guard.models.clone();
+                }
+                guard.refreshing = true;
+                (true, false, Vec::new())
+            }
+        }
+    };
+    if should_bg {
+        std::thread::spawn(move || {
+            let fresh = fetch_opencode_models_uncached();
+            let cache = OPENCODE_MODELS_CACHE.get_or_init(|| Mutex::new(ModelsCache::default()));
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if !fresh.is_empty() || guard.models.is_empty() {
+                guard.models = fresh;
+            }
+            guard.updated_at = Some(Instant::now());
+            guard.refreshing = false;
+        });
+        return snapshot;
+    }
+    if should_sync {
+        let fresh = fetch_opencode_models_uncached();
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.models = fresh.clone();
+        guard.updated_at = Some(Instant::now());
+        guard.refreshing = false;
+        return fresh;
+    }
+    snapshot
 }
 
 fn fetch_agy_models_uncached() -> Vec<(String, String)> {
@@ -203,7 +325,7 @@ fn fetch_agy_models_uncached() -> Vec<(String, String)> {
 }
 
 pub fn agy_models() -> Vec<(String, String)> {
-    let cache = AGY_MODELS_CACHE.get_or_init(|| Mutex::new(AgyModelsCache::default()));
+    let cache = AGY_MODELS_CACHE.get_or_init(|| Mutex::new(ModelsCache::default()));
     let (should_sync, should_bg, snapshot) = {
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         match guard.updated_at {
@@ -227,7 +349,7 @@ pub fn agy_models() -> Vec<(String, String)> {
     if should_bg {
         std::thread::spawn(move || {
             let fresh = fetch_agy_models_uncached();
-            let cache = AGY_MODELS_CACHE.get_or_init(|| Mutex::new(AgyModelsCache::default()));
+            let cache = AGY_MODELS_CACHE.get_or_init(|| Mutex::new(ModelsCache::default()));
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
             if !fresh.is_empty() || guard.models.is_empty() {
                 guard.models = fresh;
@@ -372,7 +494,7 @@ fn parse_route<'a>(path: &'a str, secret: &str) -> Option<(Option<Cli>, &'a str)
     if secret.is_empty() || !same_secret(given, secret) {
         return None;
     }
-    for (name, cli) in [(AGY_PROVIDER, Cli::Agy), (CLAUDE_PROVIDER, Cli::Claude)] {
+    for (name, cli) in [(AGY_PROVIDER, Cli::Agy), (CLAUDE_PROVIDER, Cli::Claude), (OPENCODE_PROVIDER, Cli::OpenCode)] {
         if let Some(sub) = rest.strip_prefix(name).and_then(|r| r.strip_prefix('/')) {
             return Some((Some(cli), sub));
         }
@@ -392,6 +514,7 @@ fn respond(stream: &mut TcpStream, status: &str, body: &Value) {
 enum Cli {
     Claude,
     Agy,
+    OpenCode,
 }
 
 impl Cli {
@@ -399,6 +522,7 @@ impl Cli {
         match self {
             Cli::Claude => "claude",
             Cli::Agy => "agy",
+            Cli::OpenCode => "opencode",
         }
     }
 
@@ -406,6 +530,7 @@ impl Cli {
         match self {
             Cli::Claude => "Claude Code",
             Cli::Agy => "Antigravity",
+            Cli::OpenCode => "OpenCode",
         }
     }
 
@@ -413,6 +538,7 @@ impl Cli {
         match self {
             Cli::Claude => "Run `claude` once in a terminal to sign in, then send again.",
             Cli::Agy => "Run `agy login` in a terminal to sign in, then send again.",
+            Cli::OpenCode => "Run `opencode auth login` in a terminal to sign in, then send again.",
         }
     }
 }
@@ -688,8 +814,8 @@ fn effort_for(cli: Cli, model: &str, effort: &str) -> Option<String> {
 }
 
 fn arguments(plan: &Plan) -> Vec<String> {
-    // Antigravity gets its model, effort and mode through the protocol.
-    if plan.cli == Cli::Agy {
+    // Antigravity and OpenCode get model, effort and mode through ACP.
+    if matches!(plan.cli, Cli::Agy | Cli::OpenCode) {
         return vec!["acp".into()];
     }
     let mut args = vec![
@@ -734,7 +860,7 @@ fn blocks(cli: Cli, parts: &[Part]) -> Vec<Value> {
         .map(|p| match (p, cli) {
             (Part::Text(t), _) => json!({"type": "text", "text": t}),
             (Part::Image { mime, data }, Cli::Claude) => json!({"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}}),
-            (Part::Image { mime, data }, Cli::Agy) => json!({"type": "image", "mimeType": mime, "data": data}),
+            (Part::Image { mime, data }, Cli::Agy | Cli::OpenCode) => json!({"type": "image", "mimeType": mime, "data": data}),
         })
         .collect()
 }
@@ -865,7 +991,7 @@ impl Driver {
     fn new(plan: &Plan) -> Self {
         match plan.cli {
             Cli::Claude => Self::Claude(claude::Reader::new(&plan.model, plan.access)),
-            Cli::Agy => Self::Agy(agy::Reader::new(&plan.model, plan.effort.clone(), plan.access, &plan.folder.to_string_lossy())),
+            Cli::Agy | Cli::OpenCode => Self::Agy(agy::Reader::new(plan.cli, &plan.model, plan.effort.clone(), plan.access, &plan.folder.to_string_lossy())),
         }
     }
 
@@ -1424,7 +1550,7 @@ fn complete(stream: &mut TcpStream, route: Option<Cli>, body: &[u8]) {
     let bad = |stream: &mut TcpStream, code: &str, message: String| respond(stream, "400 Bad Request", &json!({"error": {"message": message, "type": "cli_error", "code": code}}));
     let Ok(req) = serde_json::from_slice::<Value>(body) else { return bad(stream, "invalid_request_error", "The request isn't valid JSON.".into()) };
     let asked = req["model"].as_str().unwrap_or("").to_string();
-    let named = [("antigravity/", Cli::Agy), ("claude-code/", Cli::Claude)].into_iter().find_map(|(p, c)| asked.strip_prefix(p).map(|m| (c, m.to_string())));
+    let named = [("antigravity/", Cli::Agy), ("claude-code/", Cli::Claude), ("opencode/", Cli::OpenCode)].into_iter().find_map(|(p, c)| asked.strip_prefix(p).map(|m| (c, m.to_string())));
     let (cli, model) = match (route, named) {
         (Some(c), Some((n, m))) if c == n => (c, m),
         (Some(c), _) => (c, asked.clone()),
@@ -1479,11 +1605,16 @@ fn complete(stream: &mut TcpStream, route: Option<Cli>, body: &[u8]) {
 
 fn models(route: Option<Cli>) -> Value {
     let mut data = vec![];
-    for (cli, provider) in [(Cli::Agy, AGY_PROVIDER), (Cli::Claude, CLAUDE_PROVIDER)] {
+    for (cli, provider) in [(Cli::Agy, AGY_PROVIDER), (Cli::Claude, CLAUDE_PROVIDER), (Cli::OpenCode, OPENCODE_PROVIDER)] {
         if route.is_some_and(|r| r != cli) || cached_binary(cli.binary()).is_none() {
             continue;
         }
-        for (id, label) in if cli == Cli::Agy { agy_models() } else { claude_models() } {
+        let list = match cli {
+            Cli::Agy => agy_models(),
+            Cli::Claude => claude_models(),
+            Cli::OpenCode => opencode_models(),
+        };
+        for (id, label) in list {
             let id = if route.is_some() { id } else { format!("{provider}/{id}") };
             data.push(json!({"id": id, "object": "model", "name": label, "owned_by": provider}));
         }
@@ -1569,6 +1700,9 @@ mod tests {
     fn routes_need_the_secret() {
         assert_eq!(parse_route("/k/abc/claude-code/v1/chat/completions", "abc"), Some((Some(Cli::Claude), "v1/chat/completions")));
         assert_eq!(parse_route("/k/abc/antigravity/v1/models?x=1", "abc"), Some((Some(Cli::Agy), "v1/models")));
+        assert_eq!(parse_route("/k/abc/opencode/v1/models", "abc"), Some((Some(Cli::OpenCode), "v1/models")));
+        let oc = parse_opencode_models_output("\x1b[36mopencode/claude-sonnet-4-5\x1b[0m\nanthropic/claude-opus-4-5  200k\nAvailable models:\nhttps://opencode.ai\n");
+        assert_eq!(oc, vec![("opencode/claude-sonnet-4-5".into(), "opencode/claude-sonnet-4-5".into()), ("anthropic/claude-opus-4-5".into(), "anthropic/claude-opus-4-5".into())]);
         assert_eq!(parse_route("/k/abd/claude-code/v1/models", "abc"), None);
         assert_eq!(parse_route("/claude-code/v1/models", "abc"), None);
         assert_eq!(parse_route("/k//claude-code/v1/models", ""), None);
@@ -1667,7 +1801,7 @@ mod tests {
         assert!(arguments(&plan(Cli::Claude, Some(Access::Ask))).join(" ").contains("--permission-mode manual"));
         assert!(arguments(&plan(Cli::Claude, Some(Access::Full))).join(" ").contains("--permission-mode auto"));
         for (access, mode) in [(Access::Ask, "default"), (Access::Auto, "auto"), (Access::Full, "auto")] {
-            let mut r = agy::Reader::new("m", None, Some(access), "/p");
+            let mut r = agy::Reader::new(Cli::Agy, "m", None, Some(access), "/p");
             r.start(vec![]);
             let out = r.read(&json!({"id": 2, "result": {"sessionId": "s"}}));
             assert!(sent(&out).iter().any(|v| v["method"] == "session/set_mode" && v["params"]["modeId"] == mode));
@@ -1746,7 +1880,7 @@ mod tests {
 
     #[test]
     fn a_recorded_antigravity_run_shows_every_step() {
-        let mut r = agy::Reader::new("m", None, Some(Access::Ask), "/p");
+        let mut r = agy::Reader::new(Cli::Agy, "m", None, Some(Access::Ask), "/p");
         assert_eq!(r.start(vec![json!({"type": "text", "text": "one"})])["method"], "initialize");
         let (mut out, mut turns) = (vec![], vec![]);
         for line in recorded(include_str!("cli_bridge/fixtures/agy.jsonl")) {
@@ -1812,7 +1946,7 @@ mod tests {
         assert!(matches!(&out[..], [Event::Failed(_)]), "{out:?}");
         let (out, _) = events(&[json!({"type": "result", "subtype": "error_during_execution", "errors": ["boom"]})]);
         assert!(matches!(&out[..], [Event::Failed(f)] if f.message.contains("boom")), "{out:?}");
-        let mut r = agy::Reader::new("m", None, None, "/p");
+        let mut r = agy::Reader::new(Cli::Agy, "m", None, None, "/p");
         r.start(vec![]);
         let out = r.read(&json!({"id": 1, "error": {"code": -32000, "message": "RESOURCE_EXHAUSTED: weekly quota"}}));
         assert!(matches!(&out[..], [Event::Failed(f)] if f.code == "cli_usage_limit"), "{out:?}");

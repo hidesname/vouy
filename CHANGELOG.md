@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.40] - 2026-12-23
+
+### Added
+- **OpenCode CLI Provider:** Full OpenCode CLI bridge (`opencode acp` + `opencode models`) with automatic Windows/macOS/Linux `auth.json` detection and live login polling after `opencode auth login`.
+- **Auto-Detect Local CLIs:** Signed-in local CLIs (`opencode`, `claude`, `agy`) are detected and connected automatically when no provider is configured yet.
+
+### Fixed
+- **Kimi Code & GitHub Copilot Auth:** Fixed `kimi-code` writing literal string headers into `settings.json` (which caused `X-Msh-Platform` validation errors), updated both `kimi-token` and `copilot-token` helpers to emit JSON, and added automatic startup repair for existing broken `settings.json` files.
+- **OpenCode on Windows (#2):** Fixed OpenCode CLI auth detection and model discovery after `opencode auth login` completes on Windows.
+- **Flush Window Layout:** Turned off the floating container gap by default (`float_panel: false`) and refined the concentric corner radius when enabled.
+
 ## [0.1.39] - 2026-12-22
 
 ### Added

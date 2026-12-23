@@ -1776,7 +1776,7 @@ impl Render for VouyApp {
         let outer = if round_window { if windows { px(8.) } else { px(14.) } } else { px(0.) };
         let framed = rounded || see_through || round_window;
         // A shape inside another uses the outer radius minus the gap between them.
-        let nested = px(if cfg!(target_os = "macos") { 26. } else if linux { 14. } else { 12. } - gap);
+        let nested = px(if cfg!(target_os = "macos") { 16. } else if linux { 14. } else { 12. } - gap);
         let radius = if gap > 0. { if rounded || see_through { nested } else { px(4.) } } else if !rounded && !see_through { px(0.) } else if windows { px(16.) } else if linux { px(24.) } else { px(18.) };
         let native = cfg!(windows) || (cfg!(target_os = "macos") && !window.is_fullscreen());
         let framed = framed || gap > 0.;

@@ -107,12 +107,21 @@ pub fn finish(d: &Device) -> Result<(), String> {
     Err("Sign-in timed out".into())
 }
 
+fn print_json(token: &str, expires_at: Option<u64>) {
+    let hdrs: serde_json::Map<String, Value> = headers().into_iter().map(|(k, v)| (k, json!(v))).collect();
+    let mut out = json!({"token": token, "headers": hdrs});
+    if let Some(exp) = expires_at.filter(|&e| e > 0) {
+        out["expires_at"] = json!(exp);
+    }
+    println!("{out}");
+}
+
 pub fn print_token() -> i32 {
     let saved: Value = std::fs::read_to_string(path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
     if saved["expires_at"].as_u64().unwrap_or(0) > now() + 300
         && let Some(t) = saved["access_token"].as_str()
     {
-        println!("{t}");
+        print_json(t, saved["expires_at"].as_u64());
         return 0;
     }
     let Some(refresh) = saved["refresh_token"].as_str() else {
@@ -125,8 +134,9 @@ pub fn print_token() -> i32 {
             if !v["refresh_token"].is_string() {
                 v["refresh_token"] = json!(refresh);
             }
+            let expires_at = now() + v["expires_in"].as_u64().unwrap_or(3600);
             let _ = store(&v);
-            println!("{}", v["access_token"].as_str().unwrap_or_default());
+            print_json(v["access_token"].as_str().unwrap_or_default(), Some(expires_at));
             0
         }
         _ => {
@@ -138,12 +148,10 @@ pub fn print_token() -> i32 {
 
 pub fn settings_entry() -> Value {
     let exe = crate::config::auth_helper_executable();
-    let headers: serde_json::Map<String, Value> = headers().into_iter().map(|(k, v)| (k, json!(v))).collect();
     json!({
         "protocol": "openai-chat-completions",
         "base_url": "https://api.kimi.com/coding/v1",
         "auth": {"type": "command", "command": [exe, "kimi-token"]},
-        "headers": headers,
         "tool_choice_mode": "send",
         "model_metadata": {"kimi-for-coding": {"context_window": 262144, "max_output_tokens": 32768, "supports_tool_use": true, "supports_vision": false}},
     })

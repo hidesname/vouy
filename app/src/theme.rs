@@ -169,10 +169,10 @@ fn glass_tint(dark: bool) -> f32 {
 }
 
 /// The space around the main panel when it floats, in pixels.
-pub const PANEL_GAP: f32 = 6.;
+pub const PANEL_GAP: f32 = 3.;
 
 pub fn float_panel() -> bool {
-    crate::db::pref("float_panel").and_then(|v| v.as_bool()).unwrap_or(true)
+    crate::db::pref("float_panel").and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
 static GAP_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

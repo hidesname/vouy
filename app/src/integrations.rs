@@ -146,8 +146,67 @@ pub fn check_status(binary: &str) -> (bool, String) {
                 (false, "CLI ready".into())
             }
         }
+        "opencode" => {
+            let authed = opencode_has_auth(&bin);
+            let models = crate::cli_bridge::opencode_models();
+            if authed || !models.is_empty() {
+                if !models.is_empty() {
+                    (true, format!("Connected · {} models", models.len()))
+                } else {
+                    (true, "Connected".into())
+                }
+            } else {
+                (false, "CLI ready".into())
+            }
+        }
         _ => (false, "CLI ready".into()),
     }
+}
+
+fn opencode_auth_files() -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        paths.push(std::path::PathBuf::from(xdg).join("opencode").join("auth.json"));
+    }
+    if let Some(home) = dirs::home_dir() {
+        paths.push(home.join(".local").join("share").join("opencode").join("auth.json"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            paths.push(std::path::PathBuf::from(profile).join(".local").join("share").join("opencode").join("auth.json"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            paths.push(std::path::PathBuf::from(local).join("opencode").join("auth.json"));
+        }
+        if let Some(roaming) = std::env::var_os("APPDATA") {
+            paths.push(std::path::PathBuf::from(roaming).join("opencode").join("auth.json"));
+        }
+    }
+    paths
+}
+
+fn opencode_has_auth(bin: &std::path::Path) -> bool {
+    for p in opencode_auth_files() {
+        if let Ok(raw) = std::fs::read_to_string(&p)
+            && let Ok(v) = serde_json::from_str::<Value>(&raw)
+            && v.as_object().is_some_and(|o| !o.is_empty())
+        {
+            return true;
+        }
+    }
+    if let Ok(out) = crate::engine::silent_cmd(bin).args(["auth", "list"]).env("NO_COLOR", "1").stdin(Stdio::null()).stderr(Stdio::null()).output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        if text.lines().any(|l| {
+            let low = l.trim().to_ascii_lowercase();
+            !low.is_empty() && (low.contains("oauth") || low.contains("api") || low.contains("token") || low.contains("credential")) && !low.contains("0 credentials") && !low.contains("no credentials")
+        }) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(any(windows, target_os = "linux"))]

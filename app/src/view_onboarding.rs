@@ -147,7 +147,7 @@ impl VouyApp {
     fn connect_choices(&self) -> Vec<Choice> {
         let known = |name: &str| self.prefs.providers.iter().find(|p| p.name == name).cloned();
         let mut out = vec![];
-        for (binary, name, label) in [("claude", crate::cli_bridge::CLAUDE_PROVIDER, "Claude Code"), ("agy", crate::cli_bridge::AGY_PROVIDER, "Antigravity")] {
+        for (binary, name, label) in [("claude", crate::cli_bridge::CLAUDE_PROVIDER, "Claude Code"), ("agy", crate::cli_bridge::AGY_PROVIDER, "Antigravity"), ("opencode", crate::cli_bridge::OPENCODE_PROVIDER, "OpenCode")] {
             let connected = known(name).is_some();
             if connected || self.prefs.cli_status.get(binary).is_some_and(|s| s.0) {
                 out.push(Choice { name: name.into(), label: label.into(), model: String::new(), connected, how: How::Cli(binary) });
@@ -208,7 +208,7 @@ impl VouyApp {
             let action = match (&c.how, connected) {
                 (_, true) => tr("Connected"),
                 (How::Cli(_), _) => tr("Use this computer's sign-in"),
-                (How::Account(_), _) => tr("Sign in"),
+                (How::Account(_), _) => tr("Connect"),
                 (How::Key(_), _) => tr("Paste an API key"),
                 (How::Local(_), _) => tr("Runs on this computer"),
             };
@@ -493,7 +493,7 @@ impl VouyApp {
     fn setup_page(&mut self, step: usize, w: f32, h: f32, cx: &mut Context<Self>) -> AnyElement {
         let on = ink(Theme::get(cx));
         let (title, hint) = match step {
-            CONNECT => (tr("Pick your model"), tr("Use an account you already have. You can add more later.")),
+            CONNECT => (tr("Pick your model"), tr("Connect a provider or local model. You can skip and add one later.")),
             LOOK => (tr("Make it look right"), tr("Click a theme to try it on.")),
             _ => (tr("What do you make?"), tr("Saved only on this computer.")),
         };
