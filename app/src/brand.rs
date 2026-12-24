@@ -62,6 +62,54 @@ pub fn provider_icon(provider: &str, model: &str) -> Option<&'static str> {
     pick(&p).or_else(|| pick(&m))
 }
 
+/// The icon of a provider's own row: its logo, or a plain server when it has none here.
+pub fn provider_mark(provider: &str, model: &str) -> String {
+    let own = match provider {
+        "requesty" | "jan" | "llama-cpp" | "nano-gpt" | "scaleway" | "ovhcloud" | "llm7" | "writer" | "sarvam" | "vultr" | "synthetic" | "near-ai" => return "server".into(),
+        "kilo" => "kilocode",
+        "poe" => "poe",
+        "wandb" => "wandb",
+        "digitalocean" => "digitalocean",
+        "friendli" => "friendli",
+        "featherless" => "featherless",
+        "parasail" => "parasail",
+        "arcee" => "arcee",
+        "stepfun" | "stepfun-intl" => "stepfun",
+        "vllm" => "vllm",
+        "vercel-ai-gateway" => "vercel",
+        "huggingface" => "huggingface",
+        "together" => "together",
+        "fireworks" => "fireworks",
+        "groq" => "groq",
+        "cerebras" => "cerebras",
+        "nvidia" => "nvidia",
+        "hyperbolic" => "hyperbolic",
+        "openrouter" => "openrouter",
+        "lmstudio" => "lmstudio",
+        "ollama-local" | "ollama-cloud" => "ollama",
+        "pollinations" => "pollinations",
+        "modelscope" => "modelscope",
+        "io-net" => "ionet",
+        "bedrock" => "bedrock",
+        "opencode-go" => "opencode",
+        "llmgateway" => "llmgateway",
+        "zenmux" => "zenmux",
+        "aihubmix" => "aihubmix",
+        "aimlapi" => "aimlapi",
+        "poolside" => "poolside",
+        "reka" => "reka",
+        "longcat" => "longcat",
+        "morph" => "morph",
+        "inference-net" => "inference",
+        "gmicloud" => "gmicloud",
+        "atlascloud" => "atlascloud",
+        "crusoe" => "crusoe",
+        "phala" => "phala",
+        _ => return provider_icon(provider, model).map(icon_path).unwrap_or_else(|| "server".into()),
+    };
+    icon_path(own)
+}
+
 pub fn icon_path(name: &str) -> String {
     format!("providers/{name}")
 }
@@ -137,6 +185,15 @@ mod tests {
         assert_eq!(model_name("deepseek-reasoner"), "DeepSeek Reasoner");
         assert_eq!(model_name("claude-sonnet-4"), "Claude Sonnet 4");
         assert_eq!(model_name("llama3.3:70b"), "Llama3.3 70B");
+    }
+
+    #[test]
+    fn every_preset_has_an_icon_file() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icons");
+        for p in crate::config::PRESETS.iter() {
+            let mark = provider_mark(p.name, p.model);
+            assert!(dir.join(format!("{mark}.svg")).is_file(), "{}: {mark}", p.name);
+        }
     }
 
     #[test]

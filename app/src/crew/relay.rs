@@ -935,13 +935,13 @@ impl Snapshot {
 /// The diff of `files` against the last commit, new files included.
 fn diff_of(cwd: &Path, files: &[String]) -> Option<String> {
     let snap = Snapshot::take(cwd)?;
-    let mut args = vec!["diff", "HEAD", "--no-color", "--no-ext-diff", "--"];
+    let mut args = vec!["diff", "HEAD", "--no-color", "--no-ext-diff", "--no-textconv", "--"];
     args.extend(files.iter().map(String::as_str));
     let mut out = String::from_utf8_lossy(&git(&snap.root, &args)?).into_owned();
     for f in files.iter().take(MAX_FILES) {
         let known = git(&snap.root, &["ls-files", "--", f.as_str()]).is_some_and(|o| !o.is_empty());
         if !known && snap.root.join(f).is_file() && out.len() < DIFF_CAP {
-            out.push_str(&String::from_utf8_lossy(&git(&snap.root, &["diff", "--no-index", "--no-color", "--no-ext-diff", "--", "/dev/null", f.as_str()])?));
+            out.push_str(&String::from_utf8_lossy(&git(&snap.root, &["diff", "--no-index", "--no-color", "--no-ext-diff", "--no-textconv", "--", "/dev/null", f.as_str()])?));
         }
     }
     if out.len() > DIFF_CAP {
@@ -968,7 +968,7 @@ pub fn uncommitted(cwd: &Path) -> Option<Work> {
         return None;
     }
     let mut work = Work::default();
-    let out = git(&root, &["diff", "HEAD", "--numstat", "-z", "--no-renames", "--no-ext-diff"])?;
+    let out = git(&root, &["diff", "HEAD", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv"])?;
     for line in String::from_utf8_lossy(&out).split('\0') {
         let mut parts = line.splitn(3, '\t');
         let (Some(added), Some(removed), Some(path)) = (parts.next(), parts.next(), parts.next()) else { continue };

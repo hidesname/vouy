@@ -234,6 +234,26 @@ pub trait Page: Sized + 'static {
     fn adopt(&mut self, value: Self::Value, cx: &mut Context<Self>);
     /// Turns the page back into bytes, away from the UI thread.
     fn writer(&self) -> Option<Writer>;
+    /// Whether `merge` can join this page's edits with someone else's.
+    fn merges(&self) -> bool {
+        false
+    }
+    /// Takes in a newer file without losing edits. True when the page then
+    /// holds something the file does not.
+    fn merge(&mut self, value: Self::Value, cx: &mut Context<Self>) -> bool {
+        self.adopt(value, cx);
+        false
+    }
+    /// In the middle of something a newer file must not interrupt.
+    fn busy(&self) -> bool {
+        false
+    }
+    /// The page's own name line, when a file name is not what to show.
+    fn heading(&mut self, _: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        None
+    }
+    /// What `writer` last handed out is now on disk.
+    fn saved(&mut self) {}
 }
 
 pub fn open<P: Page>(page: &mut P, cx: &mut Context<P>) {
@@ -269,6 +289,7 @@ pub fn open<P: Page>(page: &mut P, cx: &mut Context<P>) {
                 continue;
             }
             let _ = this.update(cx, |page, cx| {
+                let (joins, busy) = (page.merges(), page.busy());
                 let s = page.shell();
                 if s.saving || s.state == State::Loading || s.path != path || s.meta != before {
                     return;
@@ -288,6 +309,10 @@ pub fn open<P: Page>(page: &mut P, cx: &mut Context<P>) {
                     if s.clash.take().is_some() {
                         cx.notify();
                     }
+                } else if joins {
+                    if !busy {
+                        pull(page, true, cx);
+                    }
                 } else if s.dirty() {
                     if s.clash != Some(Clash::Changed) {
                         s.clash = Some(Clash::Changed);
@@ -304,11 +329,18 @@ pub fn open<P: Page>(page: &mut P, cx: &mut Context<P>) {
 
 /// Reads the file again and drops edits that were not saved.
 pub fn reload<P: Page>(page: &mut P, cx: &mut Context<P>) {
+    pull(page, false, cx);
+}
+
+/// `keep` joins the file with the edits here instead of dropping them.
+fn pull<P: Page>(page: &mut P, keep: bool, cx: &mut Context<P>) {
     let loader = page.loader();
     let s = page.shell();
     s.loading += 1;
     let (ticket, rev, path) = (s.loading, s.rev, s.path.clone());
-    s.pending = None;
+    if !keep {
+        s.pending = None;
+    }
     cx.spawn(async move |this, cx| {
         let (meta, loaded) = cx
             .background_executor()
@@ -319,11 +351,15 @@ pub fn reload<P: Page>(page: &mut P, cx: &mut Context<P>) {
             })
             .await;
         let _ = this.update(cx, |page, cx| {
-            let s = page.shell();
-            if s.loading != ticket {
+            // Left alone, the next look at the file finds the change again.
+            if keep && page.busy() {
                 return;
             }
-            if s.rev != rev {
+            let s = page.shell();
+            if s.loading != ticket || (keep && s.saving) {
+                return;
+            }
+            if s.rev != rev && !keep {
                 s.clash = Some(Clash::Changed);
                 cx.notify();
                 return;
@@ -340,7 +376,16 @@ pub fn reload<P: Page>(page: &mut P, cx: &mut Context<P>) {
                     s.read_only = l.read_only;
                     s.missing = 0;
                     s.state = State::Ready;
-                    page.adopt(l.value, cx);
+                    if !keep {
+                        page.adopt(l.value, cx);
+                    } else if page.merge(l.value, cx) {
+                        edited(page, cx);
+                    }
+                }
+                // Edits stay on screen while the file can't be read.
+                Err(_) if keep && s.dirty() => {
+                    s.meta = meta;
+                    s.clash = Some(Clash::Changed);
                 }
                 Err(e) => {
                     s.meta = meta;
@@ -377,6 +422,7 @@ pub fn save<P: Page>(page: &mut P, force: bool, cx: &mut Context<P>) {
     cx.spawn(async move |this, cx| {
         let done = cx.background_executor().spawn(async move { write_locked(&path, writer, &stamp, force) }).await;
         let _ = this.update(cx, |page, cx| {
+            let (joins, busy) = (page.merges(), page.busy());
             let s = page.shell();
             s.saving = false;
             match done {
@@ -385,8 +431,16 @@ pub fn save<P: Page>(page: &mut P, force: bool, cx: &mut Context<P>) {
                     s.saved = s.saved.max(rev);
                     s.clash = None;
                     s.save_error = None;
-                    if s.dirty() {
+                    let more = s.dirty();
+                    page.saved();
+                    if more {
                         save(page, false, cx);
+                    }
+                }
+                Err(SaveError::Changed) if joins => {
+                    // While busy, the next look at the file does this.
+                    if !busy {
+                        pull(page, true, cx);
                     }
                 }
                 Err(SaveError::Changed) => s.clash = Some(Clash::Changed),
@@ -421,6 +475,7 @@ pub fn flush<P: Page>(page: &mut P) -> bool {
         Ok(meta) => {
             s.meta = meta;
             s.saved = s.rev;
+            page.saved();
             true
         }
         Err(SaveError::Changed) => {

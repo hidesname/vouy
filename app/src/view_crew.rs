@@ -55,7 +55,7 @@ impl Past {
 fn state_look(s: &State, t: &Theme) -> (&'static str, String, gpui::Hsla) {
     match s {
         State::Running => ("loading", tr("Running"), t.soft),
-        State::Done => ("check", tr("Done"), t.muted),
+        State::Done => ("plan", tr("Done"), t.muted),
         State::Stopped(_) => ("alert", tr("Stopped"), t.danger),
     }
 }
@@ -855,8 +855,7 @@ impl VouyApp {
     fn file_pill(&self, path: &str, cx: &Context<Self>) -> gpui::Div {
         let t = *Theme::get(cx);
         let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
-        let picture = if name.to_lowercase().ends_with(".png") || name.to_lowercase().ends_with(".jpg") { "image" } else { "file" };
-        div().h(px(26.)).max_w(px(220.)).px(px(10.)).flex().items_center().gap(px(6.)).rounded_full().bg(t.hover).text_size(px(12.)).text_color(t.soft).child(icon(picture, 13., t.muted)).child(div().min_w_0().truncate().child(name))
+        div().h(px(26.)).max_w(px(220.)).px(px(10.)).flex().items_center().gap(px(6.)).rounded_full().bg(t.hover).text_size(px(12.)).text_color(t.soft).child(crate::file_icons::mark(path, 14., &t)).child(div().min_w_0().truncate().child(name))
     }
 
     fn fold_button(&self, id: impl Into<gpui::ElementId>, label: String, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {

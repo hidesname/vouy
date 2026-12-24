@@ -385,6 +385,7 @@ const ask_option_docs = agentRunOptions("this request", saved_choice, .with_prov
     .{ .flag = "--timeout <seconds>", .description = "Time limit for each shell command the agent runs" },
     .{ .flag = "--config <key=value>", .description = "Override a setting for this request, with the keys vouy config set takes; repeatable" },
     .{ .flag = "--no-save", .description = "Do not save the session; incompatible with --resume" },
+    .{ .flag = "--bare", .description = "Send only --system and the prompt: no tools, skills, MCP servers, or project context; implies --no-save" },
     .{ .flag = "--no-color", .description = "Render TTY output without colors or hyperlinks; NO_COLOR or TERM=dumb also turns color off" },
     .{ .flag = "--resume <last|<id>|<folder>>", .description = "Continue the last session, a session by id, or a session's folder, in the folder that session last worked in" },
     .{ .flag = "--resume-id <id>", .description = "Continue a session by exact id", .replacement = "use --resume <id>" },
@@ -402,7 +403,7 @@ const top_level_specs_src = [_]TopLevelSpec{
     .{
         .kind = .ask,
         .token = "ask",
-        .usage = "ask " ++ agent_run_usage ++ " [--image PATH] [--system TEXT] [--json] [--stream-events] [--quiet] [--prompt-permissions] [--timeout <seconds>] [--config <key=value>] [--no-save] [--no-color] [--resume <last|<id>|<folder>>] [--] <prompt>",
+        .usage = "ask " ++ agent_run_usage ++ " [--image PATH] [--system TEXT] [--json] [--stream-events] [--quiet] [--prompt-permissions] [--timeout <seconds>] [--config <key=value>] [--no-save] [--bare] [--no-color] [--resume <last|<id>|<folder>>] [--] <prompt>",
         .summary = "Run one noninteractive request",
         .options = &ask_option_docs,
         .details = &.{

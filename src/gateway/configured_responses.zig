@@ -180,10 +180,20 @@ fn selectTools(alloc: Allocator, request: stream_provider.RequestData) !Selected
 /// Reads a successful streamed reply. The result owns the completion, whose
 /// failure detail masks `secrets` before it is cut.
 pub fn consume(alloc: Allocator, reader: *std.Io.Reader, request: stream_provider.ModelRequest, progress: ?sse.Progress, secrets: []const []const u8) !stream_provider.Result {
+    return read_reply(alloc, reader, request, progress, secrets, false);
+}
+
+/// `consume` for GitHub Copilot, see `Reducer.reencrypts_reasoning`.
+pub fn consume_copilot(alloc: Allocator, reader: *std.Io.Reader, request: stream_provider.ModelRequest, progress: ?sse.Progress, secrets: []const []const u8) !stream_provider.Result {
+    return read_reply(alloc, reader, request, progress, secrets, true);
+}
+
+fn read_reply(alloc: Allocator, reader: *std.Io.Reader, request: stream_provider.ModelRequest, progress: ?sse.Progress, secrets: []const []const u8, reencrypts_reasoning: bool) !stream_provider.Result {
     var events = request.events;
     var reducer = try responses_protocol.Reducer.init(alloc, .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages });
     defer reducer.deinit(alloc);
     reducer.requested_model = request.model;
+    reducer.reencrypts_reasoning = reencrypts_reasoning;
     reducer.secrets = secrets;
     var lines: sse.Reader = .{ .max_event_bytes = max_event_bytes, .max_total_bytes = max_stream_bytes, .progress = progress };
     defer lines.deinit(alloc);

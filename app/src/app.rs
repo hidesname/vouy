@@ -175,6 +175,10 @@ pub struct VouyApp {
     pub tides: crate::view_tides::Tides,
     pub crew: crate::view_crew::CrewState,
     pub glide: crate::view_glide::GlideState,
+    /// Tasks whose engine is still reading them, and what to send once they are open.
+    pub opening: HashMap<String, Option<String>>,
+    /// The task as its new engine tells it, by engine. Shown in one go when complete.
+    replays: HashMap<u64, Session>,
     pub dictation: crate::dictation::Dictation,
     pub composer_tags: Vec<String>,
     pub popup_index: usize,
@@ -557,6 +561,8 @@ impl VouyApp {
             tides,
             crew,
             glide,
+            opening: HashMap::new(),
+            replays: HashMap::new(),
             dictation: Default::default(),
             composer_tags: vec![],
             popup_index: 0,
@@ -687,7 +693,8 @@ impl VouyApp {
     }
 
     pub fn is_empty_thread(&self) -> bool {
-        self.session().is_none_or(|s| s.items.is_empty() && s.permission.is_none())
+        self.active.as_ref().is_none_or(|id| !self.opening.contains_key(id))
+            && self.session().is_none_or(|s| s.items.is_empty() && s.permission.is_none())
     }
 
     fn spawn_engine(&self, cx: &mut Context<Self>) -> gpui::Task<Result<Arc<Engine>, String>> {
@@ -1051,6 +1058,11 @@ impl VouyApp {
         self.scroll = ScrollHandle::new();
         self.smooth_scroll = crate::ui::smooth_scroll::SmoothScroll::new(self.scroll.clone());
         self.scroll.scroll_to_bottom();
+        if self.opening.contains_key(&t.id) {
+            self.pending_composer_focus = true;
+            cx.notify();
+            return;
+        }
         // A task whose engine exited (or whose load failed) reloads on a fresh engine.
         if self.sessions.get(&t.id).is_some_and(|s| !s.running && (!self.owners.contains_key(&s.engine.key) || (!s.loaded && matches!(s.items.last(), Some(Item::Error(_)))))) {
             if let Some(old) = self.sessions.remove(&t.id) { self.owners.remove(&old.engine.key); }
@@ -1063,17 +1075,41 @@ impl VouyApp {
             return;
         }
         self.refresh_git(cx);
-        let startup = self.spawn_engine(cx);
         let (id, cwd, title) = (t.id.clone(), crate::worktrees::live_cwd(&t.workspace), t.title.clone());
+        // The saved text shows at once. The engine's fuller copy takes its place.
+        self.opening.insert(id.clone(), None);
+        self.sessions.insert(id.clone(), Session::new(id.clone(), cwd.clone(), Some(title.clone()), Engine::standin()));
+        let saved = {
+            let id = id.clone();
+            cx.background_executor().spawn(async move { crate::session::recover_text(&id) })
+        };
+        let peek = id.clone();
+        cx.spawn(async move |this, cx| {
+            let items = saved.await;
+            let _ = this.update(cx, |app, cx| {
+                if !app.opening.contains_key(&peek) { return }
+                if let Some(s) = app.sessions.get_mut(&peek).filter(|s| s.items.is_empty()) {
+                    s.items = items;
+                    if app.active.as_ref() == Some(&peek) { app.scroll.scroll_to_bottom(); }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        let startup = self.spawn_engine(cx);
         cx.spawn(async move |this, cx| {
             let result = startup.await;
             let Ok(Some(engine)) = this.update(cx, |app, cx| {
-                if app.active.as_ref() != Some(&id) || app.sessions.contains_key(&id) {
+                if app.active.as_ref() != Some(&id) || !app.opening.contains_key(&id) {
+                    app.opening.remove(&id);
+                    app.sessions.remove(&id);
                     return None;
                 }
                 let engine = match result {
                     Ok(engine) => engine,
                     Err(e) => {
+                        app.opening.remove(&id);
+                        app.sessions.remove(&id);
                         app.active = None;
                         app.engine_error = Some(e);
                         cx.notify();
@@ -1081,38 +1117,40 @@ impl VouyApp {
                     }
                 };
                 app.owners.insert(engine.key, id.clone());
-                app.sessions.insert(id.clone(), Session::new(id.clone(), cwd.clone(), Some(title), engine.clone()));
-                app.touch(&id);
-                app.refresh_git(cx);
-                cx.notify();
+                app.replays.insert(engine.key, Session::new(id.clone(), cwd.clone(), Some(title), engine.clone()));
                 Some(engine)
             }) else { return };
             let res = engine.request("session/load", json!({"sessionId": id, "cwd": cwd, "mcpServers": [], "_meta": {"vouy": {"profileMcpServers": true}}})).await;
-            let mut recovered = if res.is_err() {
-                let session_id = id.clone();
-                cx.background_executor().spawn(async move { crate::session::recover_text(&session_id) }).await
-            } else { Vec::new() };
             let _ = this.update(cx, |app, cx| {
-                if let Some(s) = app.sessions.get_mut(&id).filter(|s| s.engine.key == engine.key) {
-                    s.loaded = res.is_ok();
-                    s.close_thoughts();
-                    match res {
-                        Ok(v) => {
-                            let cfg: Vec<ConfigOption> = v["configOptions"].as_array().into_iter().flatten().map(ConfigOption::parse).collect();
-                            if !cfg.is_empty() {
-                                s.config = cfg;
-                            }
-                        }
-                        Err(e) => {
-                            if s.items.is_empty() { s.items.append(&mut recovered); }
-                            s.items.push(Item::Error(format!("{e} · {}", crate::i18n::tr("Read only. Reopen the task to retry."))));
+                let waiting = app.opening.remove(&id).flatten();
+                let Some(mut s) = app.replays.remove(&engine.key) else { return };
+                s.loaded = res.is_ok();
+                s.close_thoughts();
+                match res {
+                    Ok(v) => {
+                        let cfg: Vec<ConfigOption> = v["configOptions"].as_array().into_iter().flatten().map(ConfigOption::parse).collect();
+                        if !cfg.is_empty() {
+                            s.config = cfg;
                         }
                     }
+                    Err(e) => {
+                        if s.items.is_empty()
+                            && let Some(shown) = app.sessions.get_mut(&id)
+                        {
+                            s.items.append(&mut shown.items);
+                        }
+                        s.items.push(Item::Error(format!("{e} · {}", crate::i18n::tr("Read only. Reopen the task to retry."))));
+                    }
                 }
+                let ready = s.loaded;
+                app.sessions.insert(id.clone(), s);
+                app.touch(&id);
                 app.checkpoint_load(&id, cx);
                 app.sub_watch(&id, cx);
                 if app.active.as_ref() == Some(&id) {
+                    app.refresh_git(cx);
                     app.scroll.scroll_to_bottom();
+                    if ready && let Some(text) = waiting { app.send(text, cx); }
                 }
                 cx.notify();
             });
@@ -1142,6 +1180,12 @@ impl VouyApp {
             cx.notify();
             return;
         };
+        // Still being read: the message stays in the box and goes out by itself.
+        if let Some(waiting) = self.opening.get_mut(&id) {
+            *waiting = Some(text);
+            cx.notify();
+            return;
+        }
         if !text.is_empty() && self.typed_setting(&text, cx) {
             return;
         }
@@ -1247,6 +1291,13 @@ impl VouyApp {
                 }}));
                 if !shown.is_empty() { shown.push('\n'); }
                 shown.push_str(&format!("📎 {name}"));
+            }
+        }
+        // A command must stay the first thing the engine reads.
+        if !text.starts_with('/') {
+            let cwd = self.sessions.get(&id).map(|s| s.cwd.clone()).unwrap_or_default();
+            if let Some(note) = self.board_note(&id, &cwd, cx) {
+                prompt.insert(0, json!({"type": "text", "text": crate::commands::hidden_note(&note)}));
             }
         }
         self.input.update(cx, |i, cx| i.clear(cx));
@@ -1744,6 +1795,10 @@ impl VouyApp {
 
     pub fn open_link(&mut self, url: String, cx: &mut Context<Self>) {
         if let Some(rel) = url.strip_prefix("vouy-file:") {
+            // Even looking at a file on a Windows share signs in to whoever runs it.
+            if rel.starts_with("//") || rel.starts_with("\\\\") {
+                return;
+            }
             let p = std::path::Path::new(rel);
             let full = if p.is_absolute() { p.to_path_buf() } else { std::path::Path::new(&self.active_cwd()).join(p) };
             if full.is_file() && let Some(kind) = crate::media_viewer::kind_of(&full) {
@@ -1763,12 +1818,7 @@ impl VouyApp {
         }
         if !crate::preview::supported() {
             if let Some(u) = crate::preview::normalize_url(&url) {
-                // A link in a reply must never launch a program: show it in its folder instead.
-                let local = crate::markdown::local_file_path(&u).map(std::path::PathBuf::from);
-                match local {
-                    Some(path) if crate::media_viewer::is_executable(&path) => crate::media_viewer::show_in_folder(&path),
-                    _ => crate::media_viewer::open_external(std::path::Path::new(&u)),
-                }
+                crate::media_viewer::follow_link(&u);
             }
             return;
         }
@@ -1911,7 +1961,9 @@ impl VouyApp {
 
     pub fn poll_preview_inspect(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.preview_id else { return };
-        if let Some(raw) = crate::preview::take_inspected(id) {
+        // A page can report a pick by itself. Only one the person asked for may
+        // write in the message box.
+        if let Some(raw) = crate::preview::take_inspected(id).filter(|_| self.preview_inspect) {
             self.preview_inspect = false;
             let info: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
             let sel = info["selector"].as_str().unwrap_or("element");
@@ -2678,6 +2730,10 @@ impl VouyApp {
                     return;
                 }
                 if method == "session/update" {
+                    if let Some(s) = self.replays.get_mut(&key) {
+                        if params["sessionId"].as_str().is_none_or(|id| id == s.id) { s.apply(&params["update"]); }
+                        return;
+                    }
                     let sid = params["sessionId"].as_str().map(str::to_string).or(owner);
                     if let Some(s) = sid.and_then(|id| self.sessions.get_mut(&id)).filter(|s| s.engine.key == key) {
                         let before = s.title.clone();
@@ -2961,13 +3017,21 @@ impl VouyApp {
                             engine.respond(id, json!({"content": reply}));
                         })
                         .detach();
+                } else if method == "libvouy/tool_call" && params["name"].as_str() == Some("whiteboard") {
+                    let engine = s.engine.clone();
+                    let cwd = s.cwd.clone();
+                    let front = self.active.as_deref() == Some(s.id.as_str());
+                    self.whiteboard_tool(params["input"].clone(), cwd, front, move |reply| engine.respond(id, reply), cx);
+                    cx.notify();
                 } else if method == "libvouy/tool_call" && params["name"].as_str() == Some("memory_manage") {
                     let engine = s.engine.clone();
                     let input = params["input"].clone();
                     let cwd = s.cwd.clone();
+                    // Only what the person wrote can become a memory.
+                    let said: Vec<String> = s.items.iter().filter_map(|i| if let Item::User { text, .. } = i { Some(text.clone()) } else { None }).collect();
                     cx.background_executor()
                         .spawn(async move {
-                            let reply = crate::memory::run_tool(&input, &cwd).unwrap_or_else(|e| format!("Memory error: {e}"));
+                            let reply = crate::memory::run_agent_tool(&input, &cwd, &said).unwrap_or_else(|e| format!("Memory error: {e}"));
                             engine.respond(id, json!({"content": reply}));
                         })
                         .detach();
@@ -3005,7 +3069,7 @@ impl VouyApp {
                     let input = params["input"].clone();
                     cx.background_executor()
                         .spawn(async move {
-                            let reply = crate::computer::run(&action, &input);
+                            let reply = crate::computer::run_for_agent(&action, &input);
                             engine.respond(id, json!({"content": reply.to_string(), "isError": reply["ok"] != true}));
                         })
                         .detach();

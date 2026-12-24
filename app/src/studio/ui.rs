@@ -19,6 +19,8 @@ pub enum Ask {
     Preview(std::path::PathBuf),
     /// The file changed, by anyone.
     Touched(std::path::PathBuf),
+    /// This file goes by this name now.
+    Named(std::path::PathBuf, String),
 }
 
 /// A small square button. `on` marks the chosen tool.
@@ -119,6 +121,7 @@ fn status<P: Page>(page: &mut P, t: &Theme) -> Option<(String, Hsla)> {
 pub fn frame<P: Page + gpui::EventEmitter<Ask>>(page: &mut P, tools: Vec<AnyElement>, body: AnyElement, cx: &mut Context<P>) -> Div {
     let t = *Theme::get(cx);
     let note = status(page, &t);
+    let heading = page.heading(cx);
     let s = page.shell();
     let (name, path, reason) = (s.name(), s.path.clone(), s.read_only.clone());
     let attach = path.clone();
@@ -138,7 +141,7 @@ pub fn frame<P: Page + gpui::EventEmitter<Ask>>(page: &mut P, tools: Vec<AnyElem
                 .items_baseline()
                 .gap(px(7.))
                 .pr(px(6.))
-                .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(name))
+                .child(heading.unwrap_or_else(|| div().min_w_0().truncate().text_size(px(12.5)).text_color(t.text).child(name).into_any_element()))
                 .children(note.map(|(s, c)| div().flex_none().text_size(px(11.5)).text_color(c).child(s)))
                 .when_some(reason, |d, r| d.tooltip(tip(r))),
         )

@@ -89,6 +89,10 @@ pub(crate) fn act_of(c: &ToolCall, detail: Option<&Detail>) -> Act {
     if name.starts_with("browser") || is(&["web_fetch", "webfetch", "read_url_content", "open_page", "preview_audit", "site_check", "link_check", "wait_for_url"]) || c.kind == "fetch" {
         return Act::Page;
     }
+    if name == "whiteboard" {
+        let reads = c.input["action"] == "read" || ["add", "change", "remove", "title", "action"].iter().all(|k| c.input[*k].is_null());
+        return if c.input["action"] == "new" { Act::New } else if reads { Act::Read } else { Act::Edit };
+    }
     if name.contains("memory") {
         return Act::Memory;
     }
@@ -143,6 +147,11 @@ pub(crate) fn base(path: &str) -> String {
         return p.to_string();
     }
     p.rsplit(seps).next().filter(|s| !s.is_empty()).unwrap_or(p).to_string()
+}
+
+/// What to call a file in the chat. A whiteboard goes by its title.
+pub(crate) fn shown_name(path: &str) -> String {
+    crate::studio::board_title(path).unwrap_or_else(|| base(path))
 }
 
 /// The folder of `path`, short: inside the project, or from the home folder.
@@ -405,60 +414,6 @@ pub(crate) fn pulse() -> f32 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     let s = START.get_or_init(Instant::now).elapsed().as_secs_f32();
     (s / 1.6 * std::f32::consts::TAU).sin() * 0.5 + 0.5
-}
-
-/// The official language icon and color for a file path, if recognized.
-pub(crate) fn lang_icon(path: &str, t: &Theme) -> Option<(&'static str, Hsla)> {
-    let name = base(path).to_lowercase();
-    let rgb = |d: u32, l: u32| -> Hsla { gpui::rgb(if t.is_dark() { d } else { l }).into() };
-    if name == "dockerfile" || name.starts_with("dockerfile.") {
-        return Some(("langs/docker", rgb(0x52b7ff, 0x1d63ed)));
-    }
-    let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-    let pair = match ext {
-        "tsx" | "jsx" => ("langs/react", rgb(0x61dafb, 0x087ea4)),
-        "ts" | "mts" | "cts" => ("langs/ts", rgb(0x6cb2ff, 0x3178c6)),
-        "js" | "mjs" | "cjs" => ("langs/js", rgb(0xf0d264, 0x9a7b00)),
-        "rs" => ("langs/rs", rgb(0xf0986a, 0xb04a16)),
-        "py" | "pyi" => ("langs/py", rgb(0x7fb8e8, 0x306998)),
-        "go" => ("langs/go", rgb(0x6fd3e3, 0x007d9c)),
-        "zig" | "zon" => ("langs/zig", rgb(0xf2b25c, 0xa86400)),
-        "swift" => ("langs/swift", rgb(0xff9470, 0xd0441c)),
-        "html" | "htm" => ("langs/html", rgb(0xf59a7a, 0xc84b20)),
-        "css" | "scss" | "less" => ("langs/css", rgb(0x8fb4ff, 0x3558c8)),
-        "vue" => ("langs/vue", rgb(0x6ad69e, 0x2c8a5b)),
-        "svelte" => ("langs/svelte", rgb(0xff7e57, 0xcc3800)),
-        "json" | "jsonc" => ("langs/json", rgb(0xd5c08a, 0x7a5c10)),
-        "yaml" | "yml" => ("langs/yaml", rgb(0xe58a8a, 0xa63a3a)),
-        "toml" => ("langs/toml", rgb(0xc8a484, 0x7c5534)),
-        "md" | "mdx" => ("langs/md", rgb(0xb6bcc6, 0x59616e)),
-        "sh" | "bash" | "zsh" | "fish" | "ps1" => ("langs/sh", rgb(0x86cfa0, 0x257547)),
-        "sql" | "db" | "sqlite" => ("langs/sql", rgb(0x9ad0c2, 0x23705d)),
-        "c" | "h" => ("langs/c", rgb(0x8cb4e8, 0x2b5797)),
-        "cpp" | "cc" | "cxx" | "hpp" | "hh" => ("langs/cpp", rgb(0x7aa4e8, 0x00599c)),
-        "kt" | "kts" => ("langs/kt", rgb(0xb08cf5, 0x6b3fd8)),
-        "rb" => ("langs/rb", rgb(0xee7b7b, 0xb02222)),
-        "php" => ("langs/php", rgb(0xa3a8df, 0x59609e)),
-        "dart" => ("langs/dart", rgb(0x5ec8f2, 0x0175c2)),
-        "lua" => ("langs/lua", rgb(0x7c9cf2, 0x1a3a9c)),
-        _ => return None,
-    };
-    Some(pair)
-}
-
-/// The mark of a kind of file: its language icon in its own color, with no box behind it.
-pub(crate) fn file_mark(path: &str, size: f32, t: &Theme) -> AnyElement {
-    if let Some((svg_name, color)) = lang_icon(path, t) {
-        return icon(svg_name, size, color).into_any_element();
-    }
-    let name = base(path).to_lowercase();
-    let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
-    match ext {
-        "csv" | "xlsx" | "tsv" => icon("st-sheet", size, t.soft).into_any_element(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "ico" => icon("image", size, t.soft).into_any_element(),
-        "pdf" | "docx" | "pptx" => icon("st-doc", size, t.soft).into_any_element(),
-        _ => icon("file", size, t.muted).into_any_element(),
-    }
 }
 
 /// A site's own icon. Many are drawn for a white page, so they get one.
@@ -783,8 +738,12 @@ impl VouyApp {
         let subject = subject_of(c);
         let say = |now: &str, then: &str| tr(if live { now } else { then });
         let name = || {
+            if c.name == "whiteboard" {
+                let named = c.input["path"].as_str().filter(|p| !p.is_empty()).map(shown_name).or(c.input["title"].as_str().map(str::to_string));
+                return one_line(&named.unwrap_or_else(|| tr("Whiteboard")), 70);
+            }
             let path = c.diffs.first().map(|d| d.path.clone()).filter(|p| !p.is_empty()).unwrap_or(subject.clone());
-            one_line(&base(&path), 70)
+            one_line(&shown_name(&path), 70)
         };
         let quiet = subject.trim().is_empty();
         match act {
@@ -802,7 +761,7 @@ impl VouyApp {
             Act::Page => (say("Opening", "Opened"), crate::markdown::short_url(&one_line(&subject, 120)), true),
             Act::Memory => match c.input["action"].as_str().unwrap_or("search") {
                 "search" | "list" | "read" | "get" => (say("Checking memory", "Checked memory"), one_line(&subject, 70), true),
-                _ => (say("Updating memory", "Updated memory"), String::new(), false),
+                _ => (say("Updating memory", "Updated memory"), one_line(c.input["content"].as_str().unwrap_or_default(), 90), false),
             },
             Act::Image => (say("Creating an image", "Created an image"), String::new(), false),
             Act::Skill => (say("Using the skill", "Used the skill"), one_line(c.input["skill"].as_str().or(c.input["name"].as_str()).unwrap_or(&subject), 60), false),
@@ -851,7 +810,7 @@ impl VouyApp {
                     let mut files: Vec<String> = calls.iter().map(|c| c.diffs.first().map(|d| d.path.clone()).unwrap_or_else(|| subject_of(c))).collect();
                     files.sort();
                     files.dedup();
-                    (tr("Edited"), if files.len() == 1 { base(&files[0]) } else { crate::tf!("{n} files", n = files.len()) })
+                    (tr("Edited"), if files.len() == 1 { shown_name(&files[0]) } else { crate::tf!("{n} files", n = files.len()) })
                 }
                 Act::Run => (tr("Ran"), crate::tf!("{n} commands", n = n)),
                 Act::Web => (tr("Searched the web"), crate::tf!("{n} times", n = n)),
@@ -901,14 +860,14 @@ impl VouyApp {
         let id = format!("ln-{}", c.id);
         let file = matches!(act, Act::Read | Act::Edit | Act::New | Act::Delete | Act::Move);
         let mark = if file {
-            file_mark(&path, 16., &t)
+            crate::file_icons::mark(&path, 16., &t)
         } else if act == Act::Find && !failed {
             let trimmed = subject.trim();
             let is_pattern = trimmed.is_empty() || trimmed.contains('*') || trimmed.contains('?') || trimmed.contains(' ');
             if c.name == "list_dir" || c.name == "ls" || (!is_pattern && !base(trimmed).contains('.')) {
                 icon("folder", 15., t.soft).into_any_element()
             } else if !is_pattern && base(trimmed).contains('.') {
-                file_mark(trimmed, 16., &t)
+                crate::file_icons::mark(trimmed, 16., &t)
             } else {
                 icon("search", 15., t.soft).into_any_element()
             }
@@ -916,7 +875,7 @@ impl VouyApp {
             icon(act.icon(), 15., if failed { t.danger } else { act.tint(&t) }).into_any_element()
         };
         let mut row = if file {
-            line(id, mark, base(&path), folder(&path, &s.cwd), false, &t)
+            line(id, mark, shown_name(&path), folder(&path, &s.cwd), false, &t)
         } else {
             let (verb, object, blue) = self.words(s, c, act);
             let lead = if object.is_empty() { verb } else { object };
@@ -1021,7 +980,7 @@ impl VouyApp {
                             .text_size(px(12.5))
                             .text_color(t.muted)
                             .hover(|s| s.text_color(t.text))
-                            .child(file_mark(&path, 16., &t))
+                            .child(crate::file_icons::mark(&path, 16., &t))
                             .child(div().flex_1().min_w_0().truncate().child(std::path::Path::new(&path).strip_prefix(&s.cwd).map_or(path.clone(), |p| p.display().to_string())))
                             .child(icon("external", 13., t.faint))
                             .on_click(cx.listener(move |this, _, _, cx| this.open_link(format!("vouy-file:{link}"), cx))),
@@ -1061,7 +1020,7 @@ impl VouyApp {
                 .children(f.hits.iter().take(shown).enumerate().map(|(i, h)| {
                     let path = h.path.clone();
                     let words = if h.text.is_empty() { folder(&h.path, &s.cwd) } else { h.text.clone() };
-                    line(format!("ht-{}-{i}", c.id), file_mark(&h.path, 16., &t), base(&h.path), words, !h.text.is_empty(), &t)
+                    line(format!("ht-{}-{i}", c.id), crate::file_icons::mark(&h.path, 16., &t), shown_name(&h.path), words, !h.text.is_empty(), &t)
                         .cursor_pointer()
                         .hover(|s| s.bg(t.hover))
                         .children(h.line.map(|n| detail_text(crate::tf!("line {n}", n = n), &t)))
@@ -1294,7 +1253,7 @@ impl VouyApp {
         } else {
             step.body(card(&t).px(px(13.)).py(px(9.)).children(entries.iter().map(|e| {
                 let (mark, color, words) = match e.status.as_str() {
-                    "completed" => ("check-circle", t.muted, t.muted),
+                    "completed" => ("circle", t.faint, t.muted),
                     "in_progress" => ("run-node", t.text, t.text),
                     _ => ("circle", t.faint, t.soft),
                 };
@@ -1305,7 +1264,7 @@ impl VouyApp {
                     .gap(px(10.))
                     .py(px(3.))
                     .child(div().h(px(20.)).flex().items_center().when(live, |d| d.opacity(0.4 + 0.6 * pulse())).child(icon(mark, 15., color)))
-                    .child(div().flex_1().min_w_0().text_size(px(13.)).line_height(px(20.)).text_color(words).when(e.status == "in_progress", |d| d.font_weight(FontWeight::MEDIUM)).child(e.content.clone()))
+                    .child(div().flex_1().min_w_0().text_size(px(13.)).line_height(px(20.)).text_color(words).when(e.status == "in_progress", |d| d.font_weight(FontWeight::MEDIUM)).when(e.status == "completed", |d| d.line_through()).child(e.content.clone()))
             })))
         };
         step.draw(rail, t, self.flip(key, cx))
@@ -1373,7 +1332,7 @@ impl VouyApp {
                 d.child(
                     div().flex().flex_col().px(px(5.)).pb(px(5.)).children(list.iter().take(shown).enumerate().map(|(i, (path, what))| {
                         let link = path.clone();
-                        line(format!("fc-{key}-{i}"), file_mark(path, 16., &t), base(path), folder(path, &s.cwd), false, &t)
+                        line(format!("fc-{key}-{i}"), crate::file_icons::mark(path, 16., &t), base(path), folder(path, &s.cwd), false, &t)
                             .cursor_pointer()
                             .hover(|s| s.bg(t.hover))
                             .child(match count(path) {

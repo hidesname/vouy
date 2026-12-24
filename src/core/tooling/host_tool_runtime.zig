@@ -126,6 +126,7 @@ pub const Runtime = struct {
                 .bool => |declared| declared,
                 else => return error.InvalidHostTool,
             } else !idempotent;
+            const approval: ?tool_dispatch.HostApproval = if (entry.object.get("approval")) |value_| try parseApproval(alloc, value_) else null;
             if (description_value != .string or schema_value != .object) return error.InvalidHostTool;
             if (description_value.string.len > max_description_bytes) {
                 return error.HostToolDescriptionTooLarge;
@@ -165,6 +166,7 @@ pub const Runtime = struct {
                 .model_visible = false,
                 .host_concurrent = !writes,
                 .host_idempotent = idempotent,
+                .host_approval = approval,
                 .executor_kind = .host,
                 .activity_kind = .command,
                 .action_label = "Running",
@@ -215,6 +217,25 @@ pub fn providerProjection(tool: tool_dispatch.Tool) tool_dispatch.Tool {
     projected.reads_only_fn = readsOnly;
     projected.irreversible_fn = irreversible;
     return projected;
+}
+
+/// Reads a host tool's `approval`: an object from an action to `none`, `ask`
+/// or `review`, where `*` stands for every other action.
+fn parseApproval(alloc: Allocator, value: std.json.Value) ParseError!tool_dispatch.HostApproval {
+    if (value != .object) return error.InvalidHostTool;
+    var fallback: tool_dispatch.HostApprovalLevel = .review;
+    var entries: std.ArrayList(tool_dispatch.HostApproval.Entry) = .empty;
+    var it = value.object.iterator();
+    while (it.next()) |field| {
+        if (field.value_ptr.* != .string) return error.InvalidHostTool;
+        const level = std.meta.stringToEnum(tool_dispatch.HostApprovalLevel, field.value_ptr.string) orelse return error.InvalidHostTool;
+        if (std.mem.eql(u8, field.key_ptr.*, "*")) {
+            fallback = level;
+        } else {
+            try entries.append(alloc, .{ .action = try alloc.dupe(u8, field.key_ptr.*), .level = level });
+        }
+    }
+    return .{ .fallback = fallback, .by_action = entries.items };
 }
 
 const RawInput = struct {
@@ -479,4 +500,36 @@ test "FXC-2206: a host tool's schema parse returns OutOfMemory at every allocati
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
     defer parsed.deinit();
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, initRuntimeFromTools, .{parsed.value});
+}
+
+test "a host tool's approval follows its action and its strictest step" {
+    const alloc = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+        \\[{"name":"job","description":"d","inputSchema":{},"approval":{"list":"none","click":"ask","start":"review","batch":"none"}},
+        \\ {"name":"plain","description":"d","inputSchema":{}}]
+    , .{});
+    defer parsed.deinit();
+    var runtime = try Runtime.init(alloc, parsed.value);
+    defer runtime.deinit();
+    try std.testing.expect(runtime.tools[1].host_approval == null);
+    const approval = runtime.tools[0].host_approval.?;
+    const cases = [_]struct { []const u8, tool_dispatch.HostApprovalLevel }{
+        .{ "{\"action\":\"list\"}", .none },
+        .{ "{\"action\":\"click\"}", .ask },
+        .{ "{\"action\":\" START \"}", .review },
+        .{ "{\"action\":\"other\"}", .review },
+        .{ "{}", .review },
+        .{ "not json", .review },
+        .{ "{\"action\":[\"list\"]}", .review },
+        .{ "{\"action\":\"batch\",\"actions\":[{\"action\":\"list\"}]}", .none },
+        .{ "{\"action\":\"batch\",\"actions\":[{\"action\":\"list\"},{\"action\":\"start\"}]}", .review },
+        .{ "{\"action\":\"batch\",\"actions\":\"[{\\\"action\\\":\\\"start\\\"}]\"}", .review },
+    };
+    for (cases) |case| try std.testing.expectEqual(case[1], try approval.levelFor(alloc, case[0]));
+
+    const bad = try std.json.parseFromSlice(std.json.Value, alloc,
+        \\[{"name":"job","description":"d","inputSchema":{},"approval":{"start":"never"}}]
+    , .{});
+    defer bad.deinit();
+    try std.testing.expectError(error.InvalidHostTool, Runtime.init(alloc, bad.value));
 }

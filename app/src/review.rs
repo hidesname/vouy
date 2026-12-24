@@ -33,6 +33,17 @@ pub struct FileChange {
     pub adds: usize,
     pub dels: usize,
     pub binary: bool,
+    /// Taken out of git with `git rm --cached`, but still on disk.
+    pub kept: bool,
+    /// When a picture small enough for a thumbnail was last written.
+    pub thumb: Option<std::time::SystemTime>,
+}
+
+impl FileChange {
+    /// Pictures, videos and other files without lines to compare.
+    pub fn plain(&self) -> bool {
+        self.binary || is_picture(&self.path) || crate::media_viewer::kind_of(Path::new(&self.path)).is_some()
+    }
 }
 
 #[derive(Clone, Default, PartialEq, Debug)]
@@ -73,9 +84,14 @@ fn read(cwd: &str, args: &[&str]) -> Option<String> {
 
 /// Runs git with a list of paths on stdin, which has no length limit.
 fn with_paths(cwd: &str, args: &[&str], paths: &[&str]) -> Result<String, String> {
-    use std::io::Write;
     let mut c = git(cwd);
-    c.args(args).args(["--pathspec-from-file=-", "--pathspec-file-nul"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    c.args(args);
+    feed(c, paths)
+}
+
+fn feed(mut c: Command, paths: &[&str]) -> Result<String, String> {
+    use std::io::Write;
+    c.args(["--pathspec-from-file=-", "--pathspec-file-nul"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let mut child = c.spawn().map_err(|e| e.to_string())?;
     let text = paths.join("\0");
     if let Some(mut pipe) = child.stdin.take() {
@@ -91,8 +107,30 @@ fn outcome(out: std::io::Result<std::process::Output>) -> Result<String, String>
         return Ok(stdout.into_owned());
     }
     let lines: Vec<&str> = stderr.lines().chain(stdout.lines()).map(str::trim).filter(|l| !l.is_empty()).collect();
-    let line = lines.iter().find(|l| l.starts_with("fatal:") || l.starts_with("error:") || l.starts_with("! ")).or(lines.first());
-    Err(line.map(|l| l.trim_start_matches("fatal: ").trim_start_matches("error: ").to_string()).unwrap_or_else(|| "git failed".into()))
+    let Some(at) = lines.iter().position(|l| l.starts_with("fatal:") || l.starts_with("error:") || l.starts_with("! ")).or((!lines.is_empty()).then_some(0)) else { return Err("git failed".into()) };
+    // The line that names the problem first, then all git and its hooks said.
+    let mut text = lines[at].trim_start_matches("fatal: ").trim_start_matches("error: ").to_string();
+    for (_, l) in lines.iter().enumerate().filter(|(i, _)| *i != at).take(40) {
+        text.push('\n');
+        text.extend(l.chars().take(300));
+    }
+    Err(text)
+}
+
+/// What the working files are compared with: the last commit, or nothing at all
+/// in a repository without one.
+fn base(cwd: &str) -> String {
+    if read(cwd, &["rev-parse", "-q", "--verify", "HEAD"]).is_some() {
+        return "HEAD".into();
+    }
+    read(cwd, &["hash-object", "-t", "tree", "--stdin"]).map(|t| t.trim().to_string()).unwrap_or_else(|| "HEAD".into())
+}
+
+/// Whether the start of a file holds a zero byte, which is how git tells too.
+fn holds_zero(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = vec![];
+    std::fs::File::open(path).is_ok_and(|f| f.take(8000).read_to_end(&mut head).is_ok()) && head.contains(&0)
 }
 
 /// Reads `git status --porcelain=v2 -z --branch`. Paths outside `prefix` are dropped.
@@ -100,6 +138,7 @@ fn parse_status(text: &str, prefix: &str) -> Repo {
     let mut repo = Repo { git: true, ..Default::default() };
     let mut parts = text.split('\0');
     let here = |p: &str| p.strip_prefix(prefix).map(str::to_string);
+    let mut gone: HashSet<String> = HashSet::new();
     while let Some(line) = parts.next() {
         let Some((tag, rest)) = line.split_once(' ') else { continue };
         let mut file = None;
@@ -119,13 +158,17 @@ fn parse_status(text: &str, prefix: &str) -> Repo {
                 if let [xy, .., path] = f[..] && f.len() == 8 {
                     let kind = if xy.contains('D') { Kind::Deleted } else if xy.starts_with('A') || xy.ends_with('A') { Kind::Added } else { Kind::Changed };
                     file = here(path).map(|p| (p, None, kind, false));
+                    if xy == "D." {
+                        gone.extend(here(path));
+                    }
                 }
             }
             "2" => {
                 let from = parts.next().unwrap_or_default();
                 let f: Vec<&str> = rest.splitn(9, ' ').collect();
-                if let [.., path] = f[..] && f.len() == 9 {
-                    file = here(path).map(|p| (p, here(from), Kind::Renamed, false));
+                if let [.., score, path] = f[..] && f.len() == 9 {
+                    // A copy leaves the file it came from alone.
+                    file = here(path).map(|p| if score.starts_with('C') { (p, None, Kind::Added, false) } else { (p, here(from), Kind::Renamed, false) });
                 }
             }
             "u" => {
@@ -134,12 +177,13 @@ fn parse_status(text: &str, prefix: &str) -> Repo {
                     file = here(path).map(|p| (p, None, Kind::Conflict, false));
                 }
             }
-            "?" => file = here(rest).map(|p| (p, None, Kind::Added, true)),
+            // Taken out of git on purpose, so it is not new.
+            "?" => file = here(rest).filter(|p| !gone.contains(p)).map(|p| (p.trim_end_matches('/').to_string(), None, Kind::Added, true)),
             _ => {}
         }
         if let Some((path, old, kind, untracked)) = file {
             if repo.files.len() < FILE_LIMIT {
-                repo.files.push(FileChange { path, old, kind, untracked, adds: 0, dels: 0, binary: false });
+                repo.files.push(FileChange { path, old, kind, untracked, adds: 0, dels: 0, binary: false, kept: false, thumb: None });
             } else {
                 repo.more += 1;
             }
@@ -166,20 +210,24 @@ pub fn load(cwd: &str) -> Repo {
     let Some(prefix) = (!cwd.trim().is_empty()).then(|| read(cwd, &["rev-parse", "--show-prefix"])).flatten() else { return Repo::default() };
     let Some(status) = read(cwd, &["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all", "--", "."]) else { return Repo { git: true, ..Default::default() } };
     let mut repo = parse_status(&status, prefix.trim_end_matches(['\n', '\r']));
-    let counts = read(cwd, &["diff", "HEAD", "--numstat", "-z", "-M", "--relative"]).or_else(|| read(cwd, &["diff", "--cached", "--numstat", "-z", "--relative"])).map(|t| parse_numstat(&t)).unwrap_or_default();
+    let counts = read(cwd, &["diff", &base(cwd), "--numstat", "-z", "-M", "--relative"]).map(|t| parse_numstat(&t)).unwrap_or_default();
     let mut budget = 400;
     for f in &mut repo.files {
+        let full = Path::new(cwd).join(&f.path);
+        f.kept = f.kind == Kind::Deleted && full.symlink_metadata().is_ok();
+        if f.kind != Kind::Deleted && drawable(&f.path) {
+            f.thumb = full.metadata().ok().filter(|m| m.is_file() && m.len() < 12_000_000).and_then(|m| m.modified().ok());
+        }
         match counts.get(&f.path) {
             Some(Some((a, d))) => (f.adds, f.dels) = (*a, *d),
             Some(None) => f.binary = true,
-            None if f.untracked && budget > 0 => {
-                budget -= 1;
-                let full = Path::new(cwd).join(&f.path);
-                if full.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() < 512_000) && let Ok(bytes) = std::fs::read(&full) {
-                    f.binary = bytes.iter().take(8000).any(|b| *b == 0);
-                    if !f.binary {
-                        f.adds = String::from_utf8_lossy(&bytes).lines().count();
-                    }
+            None if f.untracked => {
+                let Ok(meta) = full.symlink_metadata() else { continue };
+                // A repository inside this one is listed as one folder.
+                f.binary = meta.is_dir() || meta.is_file() && holds_zero(&full);
+                if budget > 0 && !f.binary && meta.is_file() && meta.len() < 512_000 && let Ok(bytes) = std::fs::read(&full) {
+                    budget -= 1;
+                    f.adds = String::from_utf8_lossy(&bytes).lines().count();
                 }
             }
             None => {}
@@ -213,15 +261,95 @@ pub fn commit(cwd: &str, files: &[FileChange], message: &str) -> Result<String, 
     if paths.is_empty() {
         return Err(crate::i18n::tr("Choose a file to commit."));
     }
-    with_paths(cwd, &["add", "-A"], &paths)?;
+    // A file kept on disk stays out of git. One that is gone from the index as
+    // well has nothing left to add, and git would refuse the whole list for it.
+    let kept: HashSet<&str> = files.iter().filter(|f| f.kept).map(|f| f.path.as_str()).collect();
+    let on_disk = |p: &str| Path::new(cwd).join(p).symlink_metadata().is_ok();
+    let known: HashSet<String> = if paths.iter().all(|p| on_disk(p)) { HashSet::new() } else { read(cwd, &["ls-files", "-z"]).unwrap_or_default().split('\0').map(str::to_string).collect() };
+    let add: Vec<&str> = paths.iter().copied().filter(|p| !kept.contains(p) && (on_disk(p) || known.contains(*p))).collect();
+    if !add.is_empty() {
+        with_paths(cwd, &["add", "-A"], &add)?;
+    }
     // Git refuses to commit a part of a merge, so a merge is finished whole.
     let merging = read(cwd, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_some();
-    if merging {
+    let others = if merging { vec![] } else { staged_besides(cwd, &paths)? };
+    if others.is_empty() {
         outcome(git(cwd).args(["commit", "-m", message]).output())?;
     } else {
-        with_paths(cwd, &["commit", "--only", "-m", message], &paths)?;
+        commit_without(cwd, &others, message)?;
     }
     Ok(read(cwd, &["rev-parse", "--short", "HEAD"]).unwrap_or_default().trim().to_string())
+}
+
+/// What is staged anywhere in the repository and not in `paths`, from its root.
+fn staged_besides(cwd: &str, paths: &[&str]) -> Result<Vec<String>, String> {
+    let prefix = read(cwd, &["rev-parse", "--show-prefix"]).unwrap_or_default();
+    let prefix = prefix.trim_end_matches(['\n', '\r']);
+    let ours: HashSet<String> = paths.iter().map(|p| format!("{prefix}{p}")).collect();
+    let staged = outcome(git(cwd).args(["diff", "--cached", "--name-only", "--no-renames", "--no-relative", "-z"]).output())?;
+    Ok(staged.split('\0').filter(|p| !p.is_empty() && !ours.contains(*p)).map(str::to_string).collect())
+}
+
+/// Commits what is staged except `others`, which stay staged. They are taken
+/// out of a copy of the index, so the real one is never changed.
+fn commit_without(cwd: &str, others: &[String], message: &str) -> Result<(), String> {
+    struct Copy(PathBuf);
+    impl Drop for Copy {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let line = |args: &[&str]| outcome(git(cwd).args(args).output()).map(|t| t.trim_end_matches(['\n', '\r']).to_string());
+    let top = line(&["rev-parse", "--show-toplevel"])?;
+    let index = Path::new(cwd).join(line(&["rev-parse", "--git-path", "index"])?);
+    let index = std::path::absolute(index).map_err(|e| e.to_string())?;
+    let copy = Copy(index.with_file_name(format!("index.vouy-{}", std::process::id())));
+    std::fs::copy(&index, &copy.0).map_err(|e| e.to_string())?;
+    let mut reset = git(&top);
+    reset.env("GIT_INDEX_FILE", &copy.0).args(["reset", "-q"]);
+    feed(reset, &others.iter().map(String::as_str).collect::<Vec<_>>())?;
+    outcome(git(cwd).env("GIT_INDEX_FILE", &copy.0).args(["commit", "-m", message]).output()).map(|_| ())
+}
+
+/// Names of files that usually hold keys or passwords.
+fn private(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let sample = ["example", "sample", "template", "dist"].iter().any(|e| name.ends_with(e));
+    let env = name == ".env" || name.starts_with(".env.") || name.ends_with(".env") || name == ".envrc" || name == ".dev.vars";
+    let stores = [".pem", ".key", ".p12", ".pfx", ".p8", ".jks", ".keystore", ".ppk"].iter().any(|e| name.ends_with(e));
+    let known = matches!(name.as_str(), "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa" | ".npmrc" | ".pypirc" | ".netrc" | ".pgpass" | ".htpasswd" | "credentials" | "service-account.json");
+    let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
+    let data = matches!(ext, "json" | "yaml" | "yml" | "toml" | "txt" | "ini" | "xml" | "") && (name.contains("secret") || name.contains("credential"));
+    !sample && (env || stores || known || data)
+}
+
+/// The files of a commit that look like they hold a key or a password, by name
+/// or by a line that would be new in the history.
+pub fn secrets(cwd: &str, files: &[FileChange]) -> Vec<String> {
+    let bad = |l: &str| crate::toolkit::secret_kind(l).is_some();
+    // One diff for all files: a commit can have thousands.
+    let text = read(cwd, &["diff", &base(cwd), "-U0", "-M", "--no-color", "--no-ext-diff", "--no-textconv", "--relative", "--src-prefix=a/", "--dst-prefix=b/"]).unwrap_or_default();
+    let mut hits: HashSet<&str> = HashSet::new();
+    let (mut path, mut head) = ("", true);
+    for l in text.lines() {
+        if l.starts_with("diff --git ") {
+            (path, head) = ("", true);
+        } else if head && l.starts_with("+++ b/") {
+            path = l[6..].trim_end_matches('\t');
+        } else if l.starts_with("@@") {
+            head = false;
+        } else if !head && l.starts_with('+') && bad(l) {
+            hits.insert(path);
+        }
+    }
+    let whole = |f: &FileChange| {
+        let full = Path::new(cwd).join(&f.path);
+        full.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() < 20_000_000) && std::fs::read(&full).is_ok_and(|b| String::from_utf8_lossy(&b).lines().any(bad))
+    };
+    // Git writes a name with a quote or a line break in it in its own way.
+    let odd = |p: &str| p.contains(['"', '\\']) || p.contains(char::is_control);
+    let holds = |f: &FileChange| if f.untracked { !f.binary && whole(f) } else { hits.contains(f.path.as_str()) || odd(&f.path) && whole(f) };
+    files.iter().filter(|f| f.kind != Kind::Deleted && (private(&f.path) || holds(f))).map(|f| f.path.clone()).collect()
 }
 
 pub fn push(cwd: &str, repo: &Repo) -> Result<(), String> {
@@ -274,11 +402,12 @@ pub fn describe(cwd: &str, files: &[FileChange]) -> String {
     if files.len() > 200 {
         out.push_str(&format!("and {} more files\n", files.len() - 200));
     }
-    let private = |p: &str| {
+    // Lock files are long and say nothing about why.
+    let skip = |p: &str| {
         let name = p.rsplit('/').next().unwrap_or(p).to_ascii_lowercase();
-        name.starts_with(".env") || [".pem", ".key", ".p12", ".pfx", ".lock"].iter().any(|e| name.ends_with(e)) || name.contains("secret") || name.contains("credential")
+        private(p) || name.starts_with(".env") || name.contains("secret") || name.contains("credential") || name.contains("lock.") || name.ends_with(".lock")
     };
-    for f in files.iter().filter(|f| !f.binary && f.kind != Kind::Deleted && !private(&f.path)).take(24) {
+    for f in files.iter().filter(|f| !f.plain() && f.kind != Kind::Deleted && !skip(&f.path)).take(24) {
         let text: String = raw_diff(cwd, f, 2).into_iter().filter(|l| l.0 != ' ').take(60).map(|(k, _, _, l)| format!("{k}{}\n", l.chars().take(200).collect::<String>())).collect();
         if crate::memory::contains_secret(&text) {
             continue;
@@ -324,6 +453,20 @@ pub fn parse_unified(text: &str) -> Vec<Raw> {
     out
 }
 
+/// A model's answer as a commit message: no fences or quotes, a title and at
+/// most a few lines below it.
+pub fn message_of(answer: &str) -> String {
+    let mut lines: Vec<&str> = answer.lines().map(str::trim_end).filter(|l| !l.trim_start().starts_with("```")).skip_while(|l| l.trim().is_empty()).take(9).collect();
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    let Some((title, rest)) = lines.split_first() else { return String::new() };
+    let title = title.trim().trim_matches(['"', '`', '*']).trim_end_matches('.');
+    let rest = rest.join("\n");
+    let rest = rest.trim();
+    if rest.is_empty() { title.to_string() } else { format!("{title}\n\n{rest}") }
+}
+
 fn raw_diff(cwd: &str, f: &FileChange, context: usize) -> Vec<Raw> {
     let full = Path::new(cwd).join(&f.path);
     if f.untracked {
@@ -335,8 +478,8 @@ fn raw_diff(cwd: &str, f: &FileChange, context: usize) -> Vec<Raw> {
     let mut paths = vec!["--"];
     paths.extend(f.old.as_deref());
     paths.push(&f.path);
-    let run = |head: &[&str]| read(cwd, &[head, &[around.as_str(), "-M", "--no-color", "--no-ext-diff", "--relative"], &paths].concat()).filter(|t| !t.is_empty());
-    let text = run(&["diff", "HEAD"]).or_else(|| run(&["diff", "--cached"])).unwrap_or_default();
+    let run = |head: &[&str]| read(cwd, &[head, &[around.as_str(), "-M", "--no-color", "--no-ext-diff", "--no-textconv", "--relative"], &paths].concat()).filter(|t| !t.is_empty());
+    let text = run(&["diff", &base(cwd)]).or_else(|| run(&["diff", "--cached"])).unwrap_or_default();
     let mut rows = parse_unified(&text);
     rows.truncate(DIFF_LINES);
     rows
@@ -457,7 +600,13 @@ impl Dir {
 
 pub fn is_picture(path: &str) -> bool {
     let ext = path.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
-    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "icns" | "svg" | "avif" | "heic" | "tiff")
+    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "icns" | "svg" | "avif" | "heic" | "tif" | "tiff")
+}
+
+/// Pictures the app can draw, for a thumbnail and the viewer.
+pub fn drawable(path: &str) -> bool {
+    let ext = path.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg" | "tif" | "tiff")
 }
 
 /// Files as a tree. Folders and groups stay shut until they are in `opened`
@@ -529,7 +678,7 @@ mod tests {
     use super::*;
 
     fn file(path: &str, kind: Kind) -> FileChange {
-        FileChange { path: path.into(), old: None, kind, untracked: false, adds: 1, dels: 1, binary: false }
+        FileChange { path: path.into(), old: None, kind, untracked: false, adds: 1, dels: 1, binary: false, kept: false, thumb: None }
     }
 
     #[test]
@@ -654,5 +803,167 @@ mod tests {
         assert!(!repo.join("fresh.txt").exists());
         assert_eq!(std::fs::read_to_string(keep.join("fresh.txt")).unwrap(), "mine\n");
         assert_eq!(std::fs::read_to_string(keep.join("keep.txt")).unwrap(), "one\ntwo\n");
+    }
+
+    /// A repository of its own in the temporary folder.
+    struct Lab(Temp, String);
+
+    impl Lab {
+        fn new(name: &str) -> Self {
+            let dir = Temp(std::env::temp_dir().join(format!("vouy-review-{name}-{}-{}", std::process::id(), crate::threads::now_ms())));
+            std::fs::create_dir_all(dir.0.join("repo")).unwrap();
+            let cwd = dir.0.join("repo").to_string_lossy().to_string();
+            let lab = Self(dir, cwd);
+            lab.git(&["init", "-q", "-b", "main"]);
+            for (k, v) in [("user.name", "T"), ("user.email", "t@example.com"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")] {
+                lab.git(&["config", k, v]);
+            }
+            lab
+        }
+        fn at(&self, path: &str) -> PathBuf {
+            Path::new(&self.1).join(path)
+        }
+        fn git(&self, args: &[&str]) -> String {
+            outcome(git(&self.1).args(args).output()).unwrap_or_else(|e| panic!("{args:?}: {e}"))
+        }
+        fn write(&self, path: &str, text: impl AsRef<[u8]>) {
+            std::fs::create_dir_all(self.at(path).parent().unwrap()).unwrap();
+            std::fs::write(self.at(path), text).unwrap();
+        }
+        fn paths(&self) -> Vec<String> {
+            let mut all: Vec<String> = load(&self.1).files.into_iter().map(|f| f.path).collect();
+            all.sort();
+            all
+        }
+        fn pick(&self, paths: &[&str]) -> Vec<FileChange> {
+            let all = load(&self.1).files;
+            paths.iter().map(|p| all.iter().find(|f| f.path == *p).cloned().unwrap_or_else(|| panic!("no {p}"))).collect()
+        }
+        /// What the last commit changed.
+        fn last(&self) -> Vec<String> {
+            let text = self.git(&["show", "--name-status", "--no-renames", "--format=", "-z", "HEAD"]);
+            let mut all: Vec<String> = text.split('\0').collect::<Vec<_>>().chunks(2).filter(|c| c.len() == 2).map(|c| format!("{} {}", c[0], c[1])).collect();
+            all.sort();
+            all
+        }
+    }
+
+    #[test]
+    fn ignored_files_are_never_listed() {
+        let lab = Lab::new("ignore");
+        lab.write("excludes", "*.global\n");
+        lab.git(&["config", "core.excludesFile", &lab.at("excludes").to_string_lossy()]);
+        lab.write(".git/info/exclude", "excludes\nlocal/\n");
+        lab.write(".gitignore", "*.log\n!keep.log\n");
+        lab.write("deep/er/.gitignore", "/only here\n");
+        for f in ["a.log", "keep.log", "x.global", "local/a.txt", "deep/er/only here", "deep/only here", "deep/er/日本 cödé.txt"] {
+            lab.write(f, "x\n");
+        }
+        assert_eq!(lab.paths(), [".gitignore", "deep/er/.gitignore", "deep/er/日本 cödé.txt", "deep/only here", "keep.log"]);
+    }
+
+    #[test]
+    fn a_repository_without_commits_works() {
+        let lab = Lab::new("unborn");
+        lab.write("one file.txt", "a\nb\n");
+        lab.write("two.txt", "c\n");
+        lab.git(&["add", "one file.txt", "two.txt"]);
+        lab.write("one file.txt", "a\nb\nmore\n");
+        let f = lab.pick(&["one file.txt"]);
+        assert_eq!((f[0].kind, f[0].adds, diff(&lab.1, &f[0]).len()), (Kind::Added, 3, 3));
+        commit(&lab.1, &f, "first").unwrap();
+        assert_eq!(lab.last(), ["A one file.txt"]);
+        assert_eq!(lab.git(&["show", "HEAD:one file.txt"]), "a\nb\nmore\n");
+        // The other one is still staged.
+        assert_eq!(lab.git(&["diff", "--cached", "--name-only"]).trim(), "two.txt");
+        // The folder around it is no repository.
+        assert_eq!(load(&lab.0.0.to_string_lossy()), Repo::default());
+    }
+
+    #[test]
+    fn what_was_staged_by_hand_commits_as_chosen() {
+        let lab = Lab::new("staged");
+        for f in ["gone.txt", "old näme.txt", "secret.txt", "sub/other.txt", "tracked.log"] {
+            lab.write(f, format!("{f}\nsome text\nto recognize\n"));
+        }
+        lab.git(&["add", "-A"]);
+        lab.git(&["commit", "-q", "-m", "first"]);
+        lab.git(&["rm", "-q", "gone.txt"]);
+        lab.git(&["mv", "old näme.txt", "new näme.txt"]);
+        // Out of git, but still on disk and now ignored.
+        lab.git(&["rm", "-q", "--cached", "secret.txt"]);
+        lab.write(".gitignore", "secret.txt\n*.log\n");
+        lab.write("tracked.log", "changed\n");
+        lab.write("sub/other.txt", "mine\n");
+        lab.git(&["add", "sub/other.txt"]);
+        let files = lab.pick(&["gone.txt", "new näme.txt", "secret.txt", "tracked.log", ".gitignore"]);
+        assert_eq!(files[1].old.as_deref(), Some("old näme.txt"));
+        assert!(files[2].kept && !files[0].kept);
+        commit(&lab.1, &files, "second").unwrap();
+        assert_eq!(lab.last(), ["A .gitignore", "A new näme.txt", "D gone.txt", "D old näme.txt", "D secret.txt", "M tracked.log"]);
+        assert!(lab.at("secret.txt").exists());
+        assert_eq!(lab.paths(), ["sub/other.txt"]);
+        assert_eq!(lab.git(&["diff", "--cached", "--name-only"]).trim(), "sub/other.txt");
+        // From a folder inside the repository, only what is in it.
+        let sub = lab.at("sub").to_string_lossy().to_string();
+        lab.write("top.txt", "x\n");
+        lab.git(&["add", "top.txt"]);
+        commit(&sub, &load(&sub).files, "third").unwrap();
+        assert_eq!(lab.last(), ["M sub/other.txt"]);
+        assert_eq!(lab.paths(), ["top.txt"]);
+        assert!(!std::fs::read_dir(lab.at(".git")).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("vouy")));
+    }
+
+    #[test]
+    fn pictures_and_binaries_have_no_diff() {
+        let lab = Lab::new("plain");
+        lab.write("a.png", b"\x89PNG\0\0");
+        lab.write("big.bin", vec![0u8; 600_000]);
+        lab.write("logo.svg", "<svg/>\n");
+        lab.write("text.txt", "x\n");
+        lab.git(&["init", "-q", "inner"]);
+        lab.write("inner/x", "x");
+        let f = lab.pick(&["a.png", "big.bin", "logo.svg", "text.txt", "inner"]);
+        assert_eq!(f.iter().map(|f| (f.plain(), f.thumb.is_some())).collect::<Vec<_>>(), [(true, true), (true, false), (true, true), (false, false), (true, false)]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_whole_error_of_a_hook_is_shown() {
+        use std::os::unix::fs::PermissionsExt;
+        let lab = Lab::new("hook");
+        lab.write("a.txt", "x\n");
+        lab.write(".git/hooks/pre-commit", "#!/bin/sh\necho 'lint: a.txt is wrong' >&2\necho 'error: 1 problem' >&2\nexit 1\n");
+        std::fs::set_permissions(lab.at(".git/hooks/pre-commit"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(commit(&lab.1, &lab.pick(&["a.txt"]), "x").unwrap_err(), "1 problem\nlint: a.txt is wrong");
+    }
+
+    #[test]
+    fn keys_are_noticed_before_a_commit() {
+        let lab = Lab::new("keys");
+        // Put together here, so this file does not look like it holds one.
+        let key = format!("{}{}", "ghp_", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+        lab.write("old.rs", format!("let k = \"{key}\";\n"));
+        lab.write("src/a b.rs", "one\n");
+        lab.git(&["add", "-A"]);
+        lab.git(&["commit", "-q", "-m", "first"]);
+        lab.write("old.rs", format!("let k = \"{key}\";\nmore\n"));
+        lab.write("src/a b.rs", format!("one\n{key}\n"));
+        for (f, text) in [(".env", "A=1\n"), (".env.example", "A=\n"), ("server.pem", "x\n"), ("secrets.rs", "fn x() {}\n"), ("new.txt", &*key), ("plain.txt", "x\n")] {
+            lab.write(f, text);
+        }
+        let files = load(&lab.1).files;
+        let mut found = secrets(&lab.1, &files);
+        found.sort();
+        assert_eq!(found, [".env", "new.txt", "server.pem", "src/a b.rs"]);
+        let told = describe(&lab.1, &files);
+        assert!(!told.contains(&key) && !told.contains("A=1") && told.contains(".env +"));
+    }
+
+    #[test]
+    fn an_answer_becomes_a_message() {
+        assert_eq!(message_of("```\n\"Fix the list.\"\n```\n"), "Fix the list");
+        assert_eq!(message_of("\nAdd icons\n\n- One\n- Two\n"), "Add icons\n\n- One\n- Two");
+        assert_eq!(message_of("  \n"), "");
     }
 }

@@ -6,7 +6,7 @@
 
 use serde_json::{Map, Value, json};
 
-pub const ABOUT: &str = "Vouy whiteboard. Edit items and the open board updates. kind is box, ellipse, text, note (all x, y, w, h, text), arrow (from, to, text) or pen (points). Units are pixels, y goes down, later items are on top. color is ink, red, orange, yellow, green, blue, purple or #rrggbb. Set fill to true to fill a box or ellipse.";
+pub const ABOUT: &str = "Vouy whiteboard. title is its name. Edit items and the open board updates. kind is box, ellipse, text, note (all x, y, w, h, text), arrow (from, to, text) or pen (points). Units are pixels, y goes down, later items are on top. color is ink, red, orange, yellow, green, blue, purple or #rrggbb. Set fill to true to fill a box or ellipse.";
 pub const MAX_ITEMS: usize = 5_000;
 pub const MAX_POINTS: usize = 2_000;
 const UNDO: usize = 200;
@@ -131,7 +131,7 @@ impl Item {
         Self { id, shape, text: String::new(), color: color.into(), fill: false, rest: Map::new() }
     }
 
-    fn read(v: &Value) -> Item {
+    pub fn read(v: &Value) -> Item {
         let whole = |v: &Value| Item { id: v["id"].as_str().unwrap_or_default().into(), shape: Shape::Unknown, text: String::new(), color: String::new(), fill: false, rest: v.as_object().cloned().unwrap_or_else(|| Map::from_iter([(String::new(), v.clone())])) };
         let shape = match v["kind"].as_str().unwrap_or_default() {
             "arrow" => read_pair(&v["from"]).zip(read_pair(&v["to"])).map(|(a, b)| Shape::Arrow(a, b)),
@@ -208,6 +208,11 @@ impl Item {
         out.extend(self.rest.iter().map(|(k, v)| (k.clone(), v.clone())));
         let body: Vec<String> = out.into_iter().map(|(k, v)| format!("{}: {v}", json!(k))).collect();
         format!("{{ {} }}", body.join(", "))
+    }
+
+    /// The item as it is saved.
+    pub fn value(&self) -> Value {
+        serde_json::from_str(&self.write()).unwrap_or_default()
     }
 
     pub fn bounds(&self) -> Option<Rect> {
@@ -293,6 +298,8 @@ pub fn simplify(points: &[P], slack: f32) -> Vec<P> {
 #[derive(Default)]
 pub struct Board {
     pub items: Vec<Item>,
+    /// Its name, as the person sees it. Empty until someone names it.
+    pub title: String,
     rest: Map<String, Value>,
     undo: Vec<Vec<Item>>,
     redo: Vec<Vec<Item>>,
@@ -311,7 +318,9 @@ impl Board {
             Some(Value::Array(_)) => return Err(crate::tf!("A board can hold {n} items", n = MAX_ITEMS)),
             Some(_) => return Err("items must be a list".into()),
         };
-        let mut board = Board { items, rest: o.iter().filter(|(k, _)| !["type", "version", "about", "items"].contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect(), ..Default::default() };
+        let title = o.get("title").and_then(Value::as_str).map(clean_title);
+        let known = |k: &str| ["type", "version", "about", "items"].contains(&k) || (k == "title" && title.is_some());
+        let mut board = Board { items, title: title.clone().unwrap_or_default(), rest: o.iter().filter(|(k, _)| !known(k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect(), ..Default::default() };
         if v["version"].as_u64().unwrap_or(1) > 1 {
             return Err("This board was made by a newer version of Vouy".into());
         }
@@ -327,8 +336,12 @@ impl Board {
         Ok(board)
     }
 
-    pub fn write(items: &[Item], rest: &Map<String, Value>) -> String {
-        let mut out = format!("{{\n  \"type\": \"vouyboard\",\n  \"version\": 1,\n  \"about\": {},\n", json!(ABOUT));
+    pub fn write(items: &[Item], title: &str, rest: &Map<String, Value>) -> String {
+        let mut out = String::from("{\n  \"type\": \"vouyboard\",\n  \"version\": 1,\n");
+        if !title.is_empty() {
+            out.push_str(&format!("  \"title\": {},\n", json!(title)));
+        }
+        out.push_str(&format!("  \"about\": {},\n", json!(ABOUT)));
         for (k, v) in rest {
             out.push_str(&format!("  {}: {v},\n", json!(k)));
         }
@@ -341,8 +354,32 @@ impl Board {
         out
     }
 
-    pub fn parts(&self) -> (Vec<Item>, Map<String, Value>) {
-        (self.items.clone(), self.rest.clone())
+    pub fn text(&self) -> String {
+        Board::write(&self.items, &self.title, &self.rest)
+    }
+
+    /// Everything but the undo history, to write away from the UI thread.
+    pub fn copy(&self) -> Board {
+        Board { items: self.items.clone(), title: self.title.clone(), rest: self.rest.clone(), ..Default::default() }
+    }
+
+    /// Takes in what someone else saved, on top of the edits made here since
+    /// `base`, the version both sides started from. What came in is one undo
+    /// step. `typing` is an item whose words are being typed; it stays.
+    /// Says whether the result still has to be saved, and which items here had
+    /// to take another id.
+    pub fn take(&mut self, base: &Board, theirs: Board, typing: Option<&str>) -> (bool, Vec<(String, String)>) {
+        let (items, moved) = merge(&base.items, &self.items, &theirs.items, typing);
+        if !same_items(&items, &self.items) {
+            self.mark();
+            self.items = items;
+        }
+        if self.title == base.title {
+            self.title.clone_from(&theirs.title);
+        }
+        let left = !same_items(&self.items, &theirs.items) || self.title != theirs.title;
+        self.rest = theirs.rest;
+        (left, moved)
     }
 
     pub fn fresh_id(&self) -> String {
@@ -386,10 +423,12 @@ impl Board {
         self.items.iter().filter_map(Item::bounds).reduce(Rect::join)
     }
 
-    pub fn svg(&self) -> String {
+    /// `side` limits the longer edge, for a picture of the board.
+    pub fn svg(&self, side: Option<f32>) -> String {
         let r = self.bounds().unwrap_or(Rect { x: 0., y: 0., w: 400., h: 300. }).grow(24.);
+        let k = side.map_or(1., |s| (s / r.w.max(r.h)).min(1.));
         let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
-        let mut out = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{} {} {} {}\" width=\"{}\" height=\"{}\" font-family=\"system-ui, sans-serif\" font-size=\"15\">\n", r.x, r.y, r.w, r.h, r.w, r.h);
+        let mut out = format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{} {} {} {}\" width=\"{}\" height=\"{}\" font-family=\"system-ui, sans-serif\" font-size=\"15\">\n", r.x, r.y, r.w, r.h, (r.w * k).max(1.), (r.h * k).max(1.));
         out.push_str(&format!("<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"#ffffff\"/>\n", r.x, r.y, r.w, r.h));
         for i in &self.items {
             let c = format!("#{:06x}", rgb(&i.color, false));
@@ -436,6 +475,64 @@ impl Board {
         out.push_str("</svg>\n");
         out
     }
+}
+
+/// One line, and short enough for a tab.
+pub fn clean_title(s: &str) -> String {
+    let flat = s.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    flat.chars().take(80).collect::<String>().trim().to_string()
+}
+
+/// Positions are rounded in the file, so items are compared as they are saved.
+fn same(a: &Item, b: &Item) -> bool {
+    a == b || a.write() == b.write()
+}
+
+fn same_items(a: &[Item], b: &[Item]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
+}
+
+fn key(i: &Item) -> String {
+    if i.shape == Shape::Unknown { format!("?{}", i.write()) } else { i.id.clone() }
+}
+
+/// Joins two edits of the same board, item by item. When both sides changed an
+/// item, `mine` wins: it is the one a person is looking at.
+fn merge(base: &[Item], mine: &[Item], theirs: &[Item], typing: Option<&str>) -> (Vec<Item>, Vec<(String, String)>) {
+    use std::collections::{HashMap, HashSet};
+    let map = |list: &'_ [Item]| list.iter().enumerate().map(|(n, i)| (key(i), n)).collect::<HashMap<_, _>>();
+    let (was, here) = (map(base), map(mine));
+    let there: HashSet<String> = theirs.iter().map(key).collect();
+    let (mut out, mut moved) = (vec![], vec![]);
+    // New on both sides under the same id, but not the same thing.
+    let mut again = HashSet::new();
+    for t in theirs {
+        let k = key(t);
+        match (was.get(&k), here.get(&k)) {
+            (Some(b), None) if same(&base[*b], t) => {}
+            (Some(b), Some(m)) => out.push(if same(&base[*b], &mine[*m]) { t.clone() } else { mine[*m].clone() }),
+            (None, Some(m)) => {
+                if !same(&mine[*m], t) {
+                    again.insert(k);
+                }
+                out.push(t.clone());
+            }
+            _ => out.push(t.clone()),
+        }
+    }
+    let mut used: HashSet<String> = out.iter().chain(mine).map(|i| i.id.clone()).collect();
+    for m in mine {
+        let k = key(m);
+        if again.contains(&k) {
+            let id = (used.len() + 1..).map(|n| format!("i{n}")).find(|id| !used.contains(id)).unwrap_or_default();
+            used.insert(id.clone());
+            moved.push((k, id.clone()));
+            out.push(Item { id, ..m.clone() });
+        } else if !there.contains(&k) && (was.get(&k).is_none_or(|b| !same(&base[*b], m)) || typing == Some(m.id.as_str())) {
+            out.push(m.clone());
+        }
+    }
+    (out, moved)
 }
 
 pub const LINE: f32 = 20.;
@@ -501,7 +598,7 @@ mod tests {
     }
 
     fn text(b: &Board) -> String {
-        Board::write(&b.items, &b.rest)
+        b.text()
     }
 
     #[test]
@@ -572,8 +669,58 @@ mod tests {
         let mut note = area("n", Kind::Note, 0., 0., 100., 60.);
         note.text = "a < b & \"c\" and quite a few more words".into();
         let b = Board { items: vec![note, area("e", Kind::Ellipse, 5., 5., 10., 10.), Item::new("p".into(), Shape::Pen(vec![p(1., 1.)]), "#ff0000")], ..Default::default() };
-        let svg = b.svg();
+        let svg = b.svg(None);
+        assert!(b.svg(Some(50.)).contains("width=\"50\""));
         assert!(svg.contains("a &lt; b") && svg.contains("#ff0000") && svg.trim_end().ends_with("</svg>"));
         assert!(svg.find("rx=\"6\"").unwrap() < svg.find("<text").unwrap(), "the note sits under its words");
+    }
+
+    #[test]
+    fn a_title_is_kept_and_older_files_have_none() {
+        let b = Board::read("{\"title\":\"  Launch\\nplan \",\"items\":[]}").unwrap();
+        assert_eq!(b.title, "Launch plan");
+        assert_eq!(Board::read(&text(&b)).unwrap().title, "Launch plan");
+        assert!(!text(&Board::read("{\"items\":[]}").unwrap()).contains("\"title\""));
+        let odd = Board::read("{\"title\":7}").unwrap();
+        assert!(odd.title.is_empty() && text(&odd).contains("\"title\": 7"));
+    }
+
+    #[test]
+    fn both_sides_keep_their_edits_and_undo_still_works() {
+        let start = r#"{"items":[{"id":"a","kind":"box","x":0,"y":0},{"id":"b","kind":"box","x":50.04,"y":0},{"id":"c","kind":"note","x":90,"y":0},{"id":"d","kind":"note","x":190,"y":0}]}"#;
+        let base = Board::read(start).unwrap();
+        let mut me = Board::read(start).unwrap();
+        me.mark();
+        me.items[0].shift(p(5., 5.));
+        me.items.retain(|i| i.id != "c");
+        me.items.push(Item::new("i5".into(), Shape::Pen(vec![p(1., 1.), p(9., 9.)]), "ink"));
+        // The other side read the saved file, moved b, dropped d, and used the same new id.
+        let mut them = Board::read(&base.text()).unwrap();
+        them.items[1].shift(p(0., 7.));
+        them.items.retain(|i| i.id != "d");
+        them.items.push(area("i5", Kind::Box, 0., 300., 10., 10.));
+        them.title = "Plan".into();
+        let (left, moved) = me.take(&base, them, None);
+        assert!(left && moved.len() == 1 && moved[0].0 == "i5");
+        let ids: Vec<&str> = me.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids[..3], ["a", "b", "i5"]);
+        assert_eq!(ids.len(), 4, "{ids:?}");
+        assert!(matches!(me.items[3].shape, Shape::Pen(_)) && me.items[3].id != "i5");
+        assert_eq!((me.items[0].bounds().unwrap().x, me.items[1].bounds().unwrap().y, me.title.as_str()), (5., 7., "Plan"));
+        // First what came in goes, then the person's own edit.
+        assert!(me.step(false) && me.items.len() == 4 && me.items[0].bounds().unwrap().x == 5.);
+        assert!(me.step(false) && me.items.len() == 4 && me.items[0].bounds().unwrap().x == 0.);
+    }
+
+    #[test]
+    fn taking_in_a_board_with_no_edits_here_is_the_same_board() {
+        let base = Board::read(r#"{"items":[{"id":"a","kind":"box","x":0.04,"y":0},{"kind":"video"}]}"#).unwrap();
+        let mut me = base.copy();
+        assert!(!me.take(&base, Board::read(&base.text()).unwrap(), None).0);
+        assert!(me.undo.is_empty(), "nothing changed, so nothing to undo");
+        assert!(!me.take(&base, Board::default(), None).0 && me.items.is_empty());
+        let mut typing = base.copy();
+        assert!(typing.take(&base, Board::default(), Some("a")).0);
+        assert_eq!(typing.items.len(), 1, "words being typed keep their item");
     }
 }

@@ -9,10 +9,12 @@ use sha2::{Digest, Sha256};
 pub const OPENROUTER: &str = "openrouter";
 const AUTH_URL: &str = "https://openrouter.ai/auth";
 const KEYS_URL: &str = "https://openrouter.ai/api/v1/auth/keys";
+pub const POLLINATIONS: &str = "pollinations";
+const POLLINATIONS_URL: &str = "https://enter.pollinations.ai/";
 const TIMEOUT: Duration = Duration::from_secs(300);
 
 pub fn supports(name: &str) -> bool {
-    name == OPENROUTER || name == crate::copilot::NAME || name == crate::kimi::NAME || name == crate::ollama_cloud::NAME || name == crate::mimo::NAME
+    name == OPENROUTER || name == POLLINATIONS || name == crate::copilot::NAME || name == crate::kimi::NAME || name == crate::ollama_cloud::NAME || name == crate::mimo::NAME
 }
 
 fn b64url(bytes: &[u8]) -> String {
@@ -178,6 +180,33 @@ fn post_json(url: &str, body: &str) -> Result<String, String> {
     child.stdin.take().ok_or("Could not reach OpenRouter")?.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Pollinations' own device sign-in for other apps. It needs no client id.
+pub fn pollinations_login() -> Result<String, String> {
+    let failed = || "Could not sign in".to_string();
+    let v: Value = serde_json::from_str(&post_json(&format!("{POLLINATIONS_URL}api/device/code"), &json!({"scope": "generate"}).to_string())?).map_err(|_| failed())?;
+    let device = v["device_code"].as_str().ok_or_else(failed)?;
+    let page = v["verification_uri_complete"].as_str().filter(|u| u.starts_with(POLLINATIONS_URL)).ok_or_else(failed)?;
+    open_browser(page)?;
+    let mut wait = v["interval"].as_u64().unwrap_or(5).clamp(2, 30);
+    let body = json!({"device_code": device}).to_string();
+    let start = Instant::now();
+    while start.elapsed() < TIMEOUT {
+        std::thread::sleep(Duration::from_secs(wait));
+        let Ok(v) = serde_json::from_str::<Value>(&post_json(&format!("{POLLINATIONS_URL}api/device/token"), &body)?) else { continue };
+        if let Some(key) = v["access_token"].as_str().filter(|k| !k.is_empty()) {
+            return Ok(key.into());
+        }
+        match v["error"].as_str() {
+            Some("authorization_pending") => {}
+            Some("slow_down") => wait += 5,
+            Some("access_denied") => return Err("Sign-in was cancelled".into()),
+            Some("expired_token") => return Err("Sign-in timed out".into()),
+            _ => return Err(failed()),
+        }
+    }
+    Err("Sign-in timed out".into())
 }
 
 pub fn openrouter_login() -> Result<String, String> {

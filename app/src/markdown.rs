@@ -44,7 +44,8 @@ pub(crate) fn local_file_path(url: &str) -> Option<String> {
     if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
         return Some(path);
     }
-    path.starts_with('/').then_some(path)
+    // file:////host/x names a file on another computer.
+    (path.starts_with('/') && !path.starts_with("//")).then_some(path)
 }
 
 fn open_link(url: String, cx: &mut gpui::App) {
@@ -314,7 +315,9 @@ impl<'a> Builder<'a> {
                 let mark = match marker {
                     Marker::Dot => mark.pl(px(6.)).child(div().size(px(5.)).rounded_full().bg(t.faint)),
                     Marker::Number(n) => mark.text_size(px(self.size)).text_color(t.muted).child(n),
-                    Marker::Done(done) => mark.child(crate::ui::icon(if done { "check-circle" } else { "circle" }, 15., if done { t.soft } else { t.faint })),
+                    // An open item is a ring, a finished one a quiet dot.
+                    Marker::Done(true) => mark.pl(px(4.)).child(div().size(px(7.)).rounded_full().bg(t.muted)),
+                    Marker::Done(false) => mark.child(crate::ui::icon("circle", 15., t.faint)),
                 };
                 div().flex().gap(px(6.)).child(mark).child(div().flex_1().min_w_0().flex().flex_col().gap(px(6.)).children(children)).into_any_element()
             }
@@ -733,11 +736,12 @@ impl gpui::RenderOnce for CodeBlock {
                     .flex()
                     .items_center()
                     .gap(px(2.))
-                    .child(crate::view_steps::file_mark(&format!("x.{ext}"), 16., &t))
+                    .child(crate::file_icons::mark(&format!("x.{ext}"), 16., &t))
                     .child(div().flex_1().min_w_0().pl(px(6.)).truncate().text_size(px(12.5)).text_color(t.muted).child(lang_name(&self.lang)))
+                    .when(copied, |d| d.child(div().flex_none().pr(px(4.)).text_size(px(12.)).text_color(t.muted).child(crate::i18n::tr("Copied"))))
                     .child(crate::ui::icon_button("wrap", "wrap", 14., cx, move |_, _, cx| wrap.update(cx, |v, cx| { v.straight = !v.straight; cx.notify(); })).size(px(24.)))
                     .child(
-                        crate::ui::icon_button("copy", if copied { "check" } else { "copy" }, 13., cx, move |_, _, cx| {
+                        crate::ui::icon_button("copy", "copy", 13., cx, move |_, _, cx| {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(code.to_string()));
                             copy.update(cx, |v, cx| {
                                 v.copied = true;
@@ -1010,7 +1014,7 @@ fn file_chip_labeled(path: &str, label: Option<&str>, t: &Theme) -> AnyElement {
                 .bg(blue.opacity(0.08))
                 .cursor_pointer()
                 .hover(|s| s.bg(blue.opacity(0.15)))
-                .child(crate::view_steps::file_mark(path, 16., t))
+                .child(crate::file_icons::mark(path, 16., t))
                 .child(div().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(blue).child(title))
                 .when(!detail.is_empty(), |d| d.child(div().min_w_0().truncate().text_size(px(12.)).text_color(t.muted).child(detail)))
                 .on_click(move |_, _, cx| open_link(open.clone(), cx)),
@@ -1098,6 +1102,7 @@ mod rich_tests {
         assert_eq!(super::local_file_path("file://localhost/tmp/a").as_deref(), Some("/tmp/a"));
         assert_eq!(super::local_file_path("file://example.com/tmp/a"), None);
         assert_eq!(super::local_file_path("file:///tmp/%00"), None);
+        assert_eq!(super::local_file_path("file:////host/share/a.exe"), None);
     }
 
     #[test]

@@ -83,6 +83,69 @@ pub fn parse_ids(v: &Value) -> Vec<String> {
     ids
 }
 
+/// The local servers that are really here, with the address each answers on:
+/// one that lists models on its port, or an app or command that is installed.
+pub fn local_servers() -> Vec<(&'static str, String)> {
+    let jobs: Vec<_> = crate::config::PRESETS
+        .iter()
+        .filter(|p| p.url.starts_with("http://localhost:") && p.name != crate::ollama_cloud::NAME)
+        .map(|p| {
+            std::thread::spawn(move || {
+                let mut urls = vec![p.url];
+                if p.name == "llama-cpp" {
+                    // The port llama.cpp used before 9931.
+                    urls.push("http://localhost:8080/v1");
+                }
+                let answering = urls.into_iter().find(|u| get_local(&format!("{u}/models")).is_some_and(|v| serves(p.name, &v)));
+                match answering {
+                    Some(u) => Some((p.name, u.to_string())),
+                    None => installed(p.name).then(|| (p.name, p.url.to_string())),
+                }
+            })
+        })
+        .collect();
+    jobs.into_iter().filter_map(|j| j.join().ok().flatten()).collect()
+}
+
+fn get_local(url: &str) -> Option<Value> {
+    let out = crate::engine::silent_cmd("curl").args(["-s", "--noproxy", "*", "--max-time", "1", url]).stdin(std::process::Stdio::null()).output().ok()?;
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+/// Other programs use these ports too, so the two servers that sign their list must have signed it.
+fn serves(name: &str, list: &Value) -> bool {
+    let Some(models) = list["data"].as_array() else { return false };
+    let owner = match name {
+        "llama-cpp" => "llamacpp",
+        "vllm" => "vllm",
+        _ => return true,
+    };
+    models.iter().any(|m| m["owned_by"].as_str() == Some(owner))
+}
+
+fn installed(name: &str) -> bool {
+    let (app, binary) = match name {
+        "lmstudio" => ("LM Studio", ""),
+        "ollama-local" => ("Ollama", "ollama"),
+        "llama-cpp" => ("", "llama-server"),
+        "vllm" => ("", "vllm"),
+        "jan" => ("Jan", ""),
+        _ => return false,
+    };
+    if !binary.is_empty() && crate::integrations::is_installed(binary) {
+        return true;
+    }
+    if app.is_empty() {
+        return false;
+    }
+    let home = dirs::home_dir().unwrap_or_default();
+    if cfg!(target_os = "macos") {
+        let bundle = format!("{app}.app");
+        return std::path::Path::new("/Applications").join(&bundle).is_dir() || home.join("Applications").join(&bundle).is_dir();
+    }
+    cfg!(windows) && dirs::data_local_dir().is_some_and(|d| d.join("Programs").join(app).is_dir())
+}
+
 pub fn fetch() -> Live {
     let dir = dirs::home_dir().unwrap_or_default().join(".vouy");
     let settings = read(&dir.join("settings.json"));
@@ -110,6 +173,9 @@ pub fn fetch() -> Live {
             std::thread::spawn(move || {
                 if name == crate::ollama_cloud::NAME {
                     return (name, false, crate::ollama_cloud::models());
+                }
+                if name == crate::copilot::NAME {
+                    return (name, false, crate::copilot::models());
                 }
                 let anthropic = is_anthropic(&protocol, &base);
                 let mut ids = get(&format!("{base}/models"), key.as_deref(), anthropic).map(|v| parse_ids(&v)).unwrap_or_default();
@@ -140,6 +206,15 @@ pub fn fetch() -> Live {
 #[cfg(test)]
 mod tests {
     use super::parse_ids;
+
+    #[test]
+    fn another_program_on_the_port_is_not_a_model_server() {
+        let list = |owner: &str| serde_json::json!({"data": [{"id": "m", "owned_by": owner}]});
+        assert!(super::serves("llama-cpp", &list("llamacpp")));
+        assert!(!super::serves("vllm", &list("someone")));
+        assert!(super::serves("jan", &list("any")));
+        assert!(!super::serves("jan", &serde_json::json!({"error": "not found"})));
+    }
 
     #[test]
     fn reads_openai_and_ollama_lists() {

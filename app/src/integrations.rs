@@ -379,18 +379,28 @@ fn extract_at_project(text: &str, projects: &[(String, std::path::PathBuf)]) -> 
 }
 
 fn send_multipart(token: &str, method: &str, chat_id: i64, field: &str, file: &std::path::Path) -> bool {
-    let url = format!("https://api.telegram.org/bot{token}/{method}");
-    crate::engine::silent_cmd("curl")
-        .args(["-q", "-fsS", "--max-time", "45", "-F"])
-        .arg(format!("chat_id={chat_id}"))
-        .arg("-F")
-        .arg(format!("{field}=@{}", file.display()))
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    let (args, config) = multipart_call(token, method, chat_id, field, file);
+    let Ok(mut child) = crate::engine::silent_cmd("curl").args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
+    let wrote = child.stdin.take().is_some_and(|mut i| i.write_all(config.as_bytes()).is_ok());
+    child.wait().is_ok_and(|s| s.success()) && wrote
+}
+
+/// curl's arguments and what it reads from stdin. Every user of the computer
+/// can read a program's arguments, so the token is never among them.
+fn multipart_call(token: &str, method: &str, chat_id: i64, field: &str, file: &std::path::Path) -> (Vec<String>, String) {
+    // In quotes, or curl would read `;` and `,` in a name as options.
+    let name = file.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
+    let args = ["-q", "-fsS", "--max-time", "45", "-K", "-", "-F"].map(str::to_string).into_iter().chain([format!("chat_id={chat_id}"), "-F".into(), format!("{field}=@\"{name}\"")]).collect();
+    (args, format!("url = \"https://api.telegram.org/bot{token}/{method}\"\n"))
+}
+
+#[cfg(test)]
+#[test]
+fn the_bot_token_is_not_a_process_argument() {
+    let (args, config) = multipart_call("12:SECRET", "sendPhoto", 7, "photo", std::path::Path::new("/tmp/a;type=b.png"));
+    assert!(!args.iter().any(|a| a.contains("SECRET")), "{args:?}");
+    assert!(config.contains("bot12:SECRET/sendPhoto"));
+    assert_eq!(args.last().unwrap(), "photo=@\"/tmp/a;type=b.png\"");
 }
 
 fn find_shareable_files(reply: &str, cwd: &std::path::Path) -> Vec<(bool, std::path::PathBuf)> {

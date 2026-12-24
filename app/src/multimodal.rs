@@ -430,6 +430,13 @@ pub fn run_document_tool(args: &Value, cwd: &str) -> Result<String, String> {
             return Err(format!("output_path escaped workspace '{}'", canon_base.display()));
         }
         let target = verified_parent.join(candidate.file_name().ok_or("Invalid output filename")?);
+        // A link would be followed out of the workspace, and git runs what is in `.git`.
+        if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err("output_path is a link to another file".into());
+        }
+        if target.strip_prefix(&canon_base).is_ok_and(|p| p.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))) {
+            return Err("output_path cannot be inside .git".into());
+        }
         return write_formatted_document(&target, &format, title, content, args);
     }
     let out_dir = canon_base;
@@ -601,5 +608,21 @@ mod tests {
     fn refuses_fake_video_generation_honestly_when_unconfigured() {
         let err = run_media_tool(&json!({"modality": "video", "prompt": "a cat flying", "model": ""}), "").unwrap_err();
         assert!(err.contains("No video generation model is configured"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_document_never_leaves_the_workspace_or_enters_git() {
+        let dir = std::env::temp_dir().join(format!("vouy-doc-escape-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("work/.git/hooks")).unwrap();
+        std::fs::write(dir.join("outside"), "safe").unwrap();
+        std::os::unix::fs::symlink(dir.join("outside"), dir.join("work/link.md")).unwrap();
+        let cwd = dir.join("work").display().to_string();
+        for path in ["link.md", ".git/hooks/post-commit", ".GIT/config", "../outside"] {
+            assert!(run_document_tool(&json!({"format": "markdown", "title": "t", "content": "bad", "output_path": path}), &cwd).is_err(), "{path}");
+        }
+        assert_eq!(std::fs::read_to_string(dir.join("outside")).unwrap(), "safe");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -884,6 +884,9 @@ pub const Reducer = struct {
     /// model is compared with (`served_model.fromReply`). Empty when the
     /// caller does not compare, so any model the reply names is kept.
     requested_model: []const u8 = "",
+    /// GitHub Copilot encrypts the same reasoning again for its final event,
+    /// so the item that ended first is kept without comparing the two.
+    reencrypts_reasoning: bool = false,
     /// The secrets the request sent, borrowed until deinit. The failure
     /// detail masks each before its cut, so a cut that splits one shows none
     /// of its bytes (RULES.md R4.8).
@@ -1157,7 +1160,7 @@ pub const Reducer = struct {
         errdefer if (json) |bytes| alloc.free(bytes);
         if (found) if (self.reasoning_items.items[low].json) |prior| {
             if (json) |bytes| {
-                if (!try json_comparison.serializedEqual(alloc, prior, bytes)) return error.ResponsesReasoningConflict;
+                if (!self.reencrypts_reasoning and !try json_comparison.serializedEqual(alloc, prior, bytes)) return error.ResponsesReasoningConflict;
                 alloc.free(bytes);
             }
             if (id_hash != null) self.reasoning_items.items[low].id_hash = id_hash;
@@ -1859,6 +1862,24 @@ test "Responses reasoning replay omits identity-only items and bounds their coun
     var limits = ToolRecordTest.limits;
     limits.events = 1;
     try std.testing.expectError(error.ResourceLimitExceeded, bounded.reducer.applyJson(bounded.alloc, "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"id\":\"a\"},{\"type\":\"reasoning\",\"id\":\"b\"}]}}", .{ .context = &bounded.context, .on_content = ToolRecordTest.ignore }, &bounded.cancelled, null, limits));
+}
+
+test "Responses reasoning encrypted again keeps the first item and still binds its identity" {
+    const done = "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"encrypted_content\":\"first\"}}";
+    var stream = ToolRecordTest.init(std.testing.allocator);
+    defer stream.deinit();
+    stream.reducer.reencrypts_reasoning = true;
+    try stream.apply(done);
+    try stream.apply("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"id\":\"rs_1\",\"type\":\"reasoning\",\"encrypted_content\":\"again\"}]}}");
+    const completion = try stream.finish();
+    defer stream.freeCompletion(completion);
+    try std.testing.expect(std.mem.find(u8, completion.provider_state_json.?, "first") != null);
+
+    var other = ToolRecordTest.init(std.testing.allocator);
+    defer other.deinit();
+    other.reducer.reencrypts_reasoning = true;
+    try other.apply(done);
+    try std.testing.expectError(error.ResponsesReasoningConflict, other.apply("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"id\":\"rs_2\",\"type\":\"reasoning\",\"encrypted_content\":\"again\"}]}}"));
 }
 
 test "Responses reasoning replay rejects conflicting final evidence and invalid supplied identity" {

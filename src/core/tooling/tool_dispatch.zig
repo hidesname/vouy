@@ -498,6 +498,61 @@ pub const ApprovalPolicy = enum {
     auto_deny_on_ask,
 };
 
+/// How a host tool's call is approved outside full access.
+pub const HostApprovalLevel = enum {
+    /// Runs without asking.
+    none,
+    /// Asks in ask mode. "Always" then covers the tool's other `ask` calls.
+    ask,
+    /// Asks in ask mode and is reviewed in auto mode. "Always" covers only
+    /// the same arguments.
+    review,
+};
+
+/// A host tool's approvals by the `action` its input names. A call whose input
+/// holds an `actions` list needs what its strictest step needs. Input that
+/// can't be read, or that names no declared action, gets the fallback or more.
+pub const HostApproval = struct {
+    pub const Entry = struct { action: []const u8, level: HostApprovalLevel };
+
+    fallback: HostApprovalLevel = .review,
+    by_action: []const Entry = &.{},
+
+    const max_depth = 4;
+
+    pub fn levelFor(self: HostApproval, scratch: Allocator, arguments_json: []const u8) Allocator.Error!HostApprovalLevel {
+        const parsed = std.json.parseFromSlice(std.json.Value, scratch, arguments_json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .review,
+        };
+        defer parsed.deinit();
+        return self.levelOf(parsed.value, 0);
+    }
+
+    fn levelOf(self: HostApproval, value: std.json.Value, depth: usize) HostApprovalLevel {
+        // Arguments are repaired to their schema's types after admission, so
+        // text that would become an object or a list is not trusted here.
+        if (value != .object or depth > max_depth) return .review;
+        var level = self.fallback;
+        if (value.object.get("action")) |action| {
+            if (action != .string) return .review;
+            const name = std.mem.trim(u8, action.string, " \t\r\n");
+            for (self.by_action) |entry| {
+                if (std.ascii.eqlIgnoreCase(entry.action, name)) level = entry.level;
+            }
+        }
+        if (value.object.get("actions")) |steps| switch (steps) {
+            .null => {},
+            .array => |list| for (list.items) |step| {
+                const inner = self.levelOf(step, depth + 1);
+                if (@intFromEnum(inner) > @intFromEnum(level)) level = inner;
+            },
+            else => return .review,
+        };
+        return level;
+    }
+};
+
 pub const RuntimeProviderKind = enum {
     none,
     run_command,
@@ -612,6 +667,9 @@ pub const Tool = struct {
     /// such a tool that is also concurrent without waiting for its intent to
     /// be stored.
     host_idempotent: bool = false,
+    /// What a host tool's calls ask for before they run. Null when the host
+    /// declares nothing, and then its calls run without asking.
+    host_approval: ?HostApproval = null,
     executor_kind: ExecutorKind = .read_file,
     activity_kind: core_types.ToolActivityKind = .read,
     requires_approval: bool = false,

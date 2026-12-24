@@ -171,9 +171,18 @@ pub fn add_kimi() -> Result<(), String> {
     save_key(crate::kimi::NAME, "signed-in")
 }
 
+/// See `copilot::heal`.
+pub fn heal_copilot(live: Option<(&str, &[(String, Value)])>) {
+    let mut s = settings();
+    if crate::copilot::heal(&mut s, live) {
+        let _ = save_settings(&s);
+    }
+}
+
 pub fn add_copilot(token: &str) -> Result<(), String> {
     let mut s = settings();
     obj(&mut s, "providers").insert(crate::copilot::NAME.into(), crate::copilot::settings_entry());
+    obj(&mut s, "models").insert(crate::copilot::NAME.into(), json!(crate::copilot::AUTO));
     save_settings(&s)?;
     let _ = std::fs::remove_file(dir().join("copilot-token.json"));
     save_key(crate::copilot::NAME, token)
@@ -471,7 +480,7 @@ fn provider_model_profile(name: &str, protocol: &str) -> (Value, Map<String, Val
             }
             (model(200_000, claude_reasoning_efforts(&all)), meta)
         }
-        "openai" | "openrouter" | "copilot" => {
+        "openai" | "openrouter" => {
             let defaults = json!({
                 "context_window": 128000,
                 "max_output_tokens": 16384,
@@ -584,7 +593,12 @@ pub fn add_provider(name: &str, base_url: &str, protocol: &str, model: &str, nee
     if protocol == "openai-chat-completions" {
         entry["tool_choice_mode"] = json!("send");
     }
-    obj(&mut s, "providers").insert(name.into(), entry);
+    let saved = obj(&mut s, "providers");
+    // The engine turns away the whole settings file above this many.
+    if saved.len() >= 32 && !saved.contains_key(name) {
+        return Err("Vouy keeps up to 32 providers. Remove one first.".into());
+    }
+    saved.insert(name.into(), entry);
     if !model.is_empty() {
         obj(&mut s, "models").insert(name.into(), json!(model));
     }
@@ -713,6 +727,7 @@ pub fn migrate_legacy_model() {
         obj(&mut s, "models").insert(provider, json!(model));
         repaired = true;
     }
+    repaired |= crate::copilot::heal(&mut s, None);
     if repaired {
         let _ = save_settings(&s);
     }
@@ -786,7 +801,7 @@ pub fn oauth_sign_in(name: &str) -> Result<(), String> {
     if !crate::oauth::supports(name) {
         return Err("Could not sign in".into());
     }
-    let key = crate::oauth::openrouter_login()?;
+    let key = if name == crate::oauth::POLLINATIONS { crate::oauth::pollinations_login()? } else { crate::oauth::openrouter_login()? };
     if !providers().1.iter().any(|p| p.name == name) {
         add_preset(name)?;
     }
@@ -796,6 +811,12 @@ pub fn oauth_sign_in(name: &str) -> Result<(), String> {
 pub fn add_preset(name: &str) -> Result<(), String> {
     let p = PRESETS.iter().find(|p| p.name == name).ok_or("unknown provider")?;
     add_provider(p.name, p.url, PROTOCOLS[p.protocol].0, p.model, p.key)
+}
+
+/// Adds a local server at the address it answers on.
+pub fn add_local(name: &str, url: &str) -> Result<(), String> {
+    let p = PRESETS.iter().find(|p| p.name == name).ok_or("unknown provider")?;
+    add_provider(p.name, url, PROTOCOLS[p.protocol].0, p.model, p.key)
 }
 
 pub fn google_unavailable(stderr: &str) -> bool {
@@ -1026,13 +1047,35 @@ pub fn provider_console(name: &str) -> Option<&'static str> {
         "poe" => Some("https://poe.com/api/keys"),
         "siliconflow-cn" => Some("https://cloud.siliconflow.cn/account/ak"),
         "nano-gpt" => Some("https://nano-gpt.com/api"),
+        "openai" => Some("https://platform.openai.com/api-keys"),
+        "groq" => Some("https://console.groq.com/keys"),
+        "cerebras" => Some("https://cloud.cerebras.ai"),
+        "nvidia" => Some("https://build.nvidia.com/settings/api-keys"),
+        "mistral" => Some("https://console.mistral.ai/api-keys"),
+        "cohere" => Some("https://dashboard.cohere.com/api-keys"),
+        "huggingface" => Some("https://huggingface.co/settings/tokens"),
+        "modelscope" => Some("https://modelscope.cn/my/myaccesstoken"),
+        "llm7" => Some("https://token.llm7.io"),
+        "io-net" => Some("https://ai.io.net/ai/api-keys"),
+        "llmgateway" => Some("https://llmgateway.io/dashboard"),
+        "zenmux" => Some("https://zenmux.ai"),
+        "poolside" => Some("https://platform.poolside.ai"),
+        "reka" => Some("https://platform.reka.ai"),
+        "longcat" => Some("https://longcat.chat/platform/api_keys"),
+        "near-ai" => Some("https://cloud.near.ai"),
+        "bedrock" => Some("https://console.aws.amazon.com/bedrock/home"),
         _ => None,
     }
 }
 
-pub const PRESETS: [Preset; 61] = [
-    Preset { name: "copilot", label: "GitHub Copilot", url: "https://api.githubcopilot.com", protocol: 0, model: "gpt-4.1", key: false },
+pub const PRESETS: [Preset; 88] = [
+    Preset { name: "copilot", label: "GitHub Copilot", url: "https://api.githubcopilot.com", protocol: 0, model: crate::copilot::AUTO, key: false },
     Preset { name: "openrouter", label: "OpenRouter", url: "https://openrouter.ai/api/v1", protocol: 0, model: "openrouter/auto", key: true },
+    Preset { name: "pollinations", label: "Pollinations", url: "https://gen.pollinations.ai/v1", protocol: 0, model: "", key: true },
+    Preset { name: "modelscope", label: "ModelScope", url: "https://api-inference.modelscope.cn/v1", protocol: 0, model: "", key: true },
+    Preset { name: "llm7", label: "LLM7", url: "https://api.llm7.io/v1", protocol: 0, model: "", key: true },
+    Preset { name: "io-net", label: "io.net Intelligence", url: "https://api.intelligence.io.solutions/api/v1", protocol: 0, model: "", key: true },
+    Preset { name: "openai", label: "OpenAI", url: "https://api.openai.com/v1", protocol: 0, model: "", key: true },
     Preset { name: "meta-muse", label: "Meta Muse", url: "https://api.meta.ai/v1", protocol: 0, model: "muse-spark-1.3", key: true },
     Preset { name: "anthropic", label: "Anthropic (Claude Sonnet, Opus)", url: "https://api.anthropic.com/v1", protocol: 1, model: "claude-sonnet-5-6", key: true },
     Preset { name: "deepseek", label: "DeepSeek", url: "https://api.deepseek.com/v1", protocol: 0, model: "deepseek-flash", key: true },
@@ -1086,6 +1129,28 @@ pub const PRESETS: [Preset; 61] = [
     Preset { name: "moonshot-cn", label: "Moonshot Kimi (China)", url: "https://api.moonshot.cn/v1", protocol: 0, model: "kimi-k3.1-pro", key: true },
     Preset { name: "minimax-cn", label: "MiniMax (China)", url: "https://api.minimax.cn/v1", protocol: 0, model: "MiniMax-M4", key: true },
     Preset { name: "siliconflow-cn", label: "SiliconFlow (China)", url: "https://api.siliconflow.cn/v1", protocol: 0, model: "", key: true },
+    Preset { name: "bedrock", label: "Amazon Bedrock", url: "https://bedrock-mantle.us-east-1.api.aws/v1", protocol: 0, model: "", key: true },
+    Preset { name: "opencode-go", label: "OpenCode Go", url: "https://opencode.ai/inference/go/openai/v1", protocol: 0, model: "", key: true },
+    Preset { name: "llmgateway", label: "LLM Gateway", url: "https://api.llmgateway.io/v1", protocol: 0, model: "", key: true },
+    Preset { name: "zenmux", label: "ZenMux", url: "https://zenmux.ai/api/v1", protocol: 0, model: "", key: true },
+    Preset { name: "aihubmix", label: "AiHubMix", url: "https://aihubmix.com/v1", protocol: 0, model: "", key: true },
+    Preset { name: "aimlapi", label: "AI/ML API", url: "https://api.aimlapi.com/v1", protocol: 0, model: "", key: true },
+    Preset { name: "poolside", label: "Poolside", url: "https://inference.poolside.ai/v1", protocol: 0, model: "", key: true },
+    Preset { name: "reka", label: "Reka", url: "https://api.reka.ai/v1", protocol: 0, model: "", key: true },
+    Preset { name: "writer", label: "Writer", url: "https://api.writer.com/v1", protocol: 0, model: "", key: true },
+    Preset { name: "longcat", label: "LongCat", url: "https://api.longcat.chat/openai/v1", protocol: 0, model: "", key: true },
+    Preset { name: "sarvam", label: "Sarvam", url: "https://api.sarvam.ai/v1", protocol: 0, model: "", key: true },
+    Preset { name: "morph", label: "Morph", url: "https://api.morphllm.com/v1", protocol: 0, model: "", key: true },
+    Preset { name: "inference-net", label: "Inference.net", url: "https://api.inference.net/v1", protocol: 0, model: "", key: true },
+    Preset { name: "gmicloud", label: "GMI Cloud", url: "https://api.gmi-serving.com/v1", protocol: 0, model: "", key: true },
+    Preset { name: "atlascloud", label: "Atlas Cloud", url: "https://api.atlascloud.ai/v1", protocol: 0, model: "", key: true },
+    Preset { name: "crusoe", label: "Crusoe", url: "https://api.inference.crusoecloud.com/v1", protocol: 0, model: "", key: true },
+    Preset { name: "vultr", label: "Vultr", url: "https://api.vultrinference.com/v1", protocol: 0, model: "", key: true },
+    Preset { name: "synthetic", label: "Synthetic", url: "https://api.synthetic.new/openai/v1", protocol: 0, model: "", key: true },
+    Preset { name: "near-ai", label: "NEAR AI", url: "https://cloud-api.near.ai/v1", protocol: 0, model: "", key: true },
+    Preset { name: "phala", label: "Phala", url: "https://inference.phala.com/v1", protocol: 0, model: "", key: true },
+    Preset { name: "stepfun-intl", label: "StepFun (Global)", url: "https://api.stepfun.ai/v1", protocol: 0, model: "", key: true },
+    Preset { name: "zhipu-coding", label: "Zhipu Coding Plan (China)", url: "https://open.bigmodel.cn/api/coding/paas/v4", protocol: 0, model: "", key: true },
     Preset { name: "lmstudio", label: "LM Studio", url: "http://localhost:1234/v1", protocol: 0, model: "", key: false },
     Preset { name: "ollama-local", label: "Ollama", url: "http://localhost:11434/v1", protocol: 0, model: "", key: false },
     Preset { name: "ollama-cloud", label: "Ollama Cloud", url: "http://localhost:11434/v1", protocol: 0, model: "gpt-oss:120b-cloud", key: false },

@@ -137,7 +137,7 @@ mod imp {
         fn vouy_glide_hud_poll_event(buf: *mut c_char, cap: usize) -> usize;
         fn vouy_glide_exec_action(json_ptr: *const c_char) -> i32;
         fn vouy_glide_clear_annotations();
-        fn vouy_glide_screen_context(buf: *mut c_char, cap: usize) -> usize;
+        fn vouy_glide_query(what: *const c_char, name: *const c_char, buf: *mut c_char, cap: usize) -> usize;
     }
 
     fn ns_view(window: &Window) -> *mut c_void {
@@ -370,10 +370,12 @@ mod imp {
         unsafe { vouy_glide_clear_annotations() };
     }
 
-    pub fn glide_screen_context() -> String {
-        let mut buf = vec![0u8; 16384];
-        let n = unsafe { vouy_glide_screen_context(buf.as_mut_ptr().cast(), buf.len()) };
-        String::from_utf8_lossy(&buf[..n.min(buf.len())]).to_string()
+    /// Asks the native side about the screen: `scene`, `mouse` or `has_app`.
+    pub fn glide_query(what: &str, name: &str) -> serde_json::Value {
+        let (Ok(what), Ok(name)) = (CString::new(what), CString::new(name)) else { return serde_json::Value::Null };
+        let mut buf = vec![0u8; 131_072];
+        let n = unsafe { vouy_glide_query(what.as_ptr(), name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        serde_json::from_slice(&buf[..n.min(buf.len())]).unwrap_or_default()
     }
 }
 
@@ -696,7 +698,6 @@ mod imp {
     pub fn glide_hud_poll_event() -> Option<String> { None }
     pub fn glide_exec_action(_json: &str) -> bool { false }
     pub fn glide_clear_annotations() {}
-    pub fn glide_screen_context() -> String { String::new() }
 }
 
 #[cfg(all(not(target_os = "linux"), not(vouy_preview)))]
@@ -746,19 +747,23 @@ mod imp {
     pub fn glide_hud_set_state(_status: &str, _transcript: &str, _flags: i32, _level: f32) {}
     pub fn glide_hud_poll_event() -> Option<String> { None }
     pub fn glide_exec_action(_json: &str) -> bool { false }
+    #[cfg(target_os = "macos")]
+    pub fn glide_query(_what: &str, _name: &str) -> serde_json::Value { serde_json::Value::Null }
     pub fn glide_clear_annotations() {}
-    pub fn glide_screen_context() -> String { String::new() }
 }
 
 pub use imp::{
     audit_viewport, back, console_clear, console_logs, create, destroy, dom_summary, error_count,
     forward, glide_clear_annotations, glide_exec_action, glide_hud_hide,
     glide_hud_is_open, glide_hud_poll_event, glide_hud_set_state, glide_hud_show,
-    glide_screen_context, live_frame, load, reload, request_screen_capture, screen_capture_allowed,
+    live_frame, load, reload, request_screen_capture, screen_capture_allowed,
     send_click, send_scroll, set_inspect, snapshot, state, sync_frame, take_inspected,
     voice_clear_transcript, voice_speak, voice_start, voice_start_in, voice_state, voice_stop,
     voice_stop_speaking,
 };
+
+#[cfg(target_os = "macos")]
+pub use imp::glide_query;
 
 #[cfg(not(target_os = "macos"))]
 pub use imp::frame_version;

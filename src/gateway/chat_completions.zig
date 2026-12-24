@@ -18,6 +18,7 @@ const debug_trace = @import("../core/shared/debug_trace.zig");
 const sse = @import("sse.zig");
 const gateway_client = @import("client.zig");
 const transport = @import("configured_transport.zig");
+const copilot = @import("copilot.zig");
 const responses = @import("configured_responses.zig");
 const responses_protocol = @import("responses_protocol.zig");
 const anthropic_messages = @import("anthropic_messages_protocol.zig");
@@ -34,7 +35,7 @@ pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
         .title_model = definition.title_model,
         // Each protocol sends signed or encrypted reasoning back, so a model
         // that binds it does here too.
-        .agent_stream = .{ .context = context, .stream_fn = stream, .build_request_fn = build, .project_replay_fn = replay_projection(definition.protocol), .binds_reasoning_fn = woozlit_model_policy.bindsReasoningAnyForm, .from_openai_or_anthropic_fn = woozlit_model_policy.fromOpenAIOrAnthropic },
+        .agent_stream = .{ .context = context, .stream_fn = stream, .build_request_fn = build, .project_replay_fn = if (copilot.serves(definition)) project_any_replay else replay_projection(definition.protocol), .binds_reasoning_fn = woozlit_model_policy.bindsReasoningAnyForm, .from_openai_or_anthropic_fn = woozlit_model_policy.fromOpenAIOrAnthropic },
         .model_catalog = model_catalog_provider(definition),
         .cli_model_catalog = .{ .context = context, .fetch_fn = fetch_cli_catalog },
         .permission_reviewer = .{ .context = context, .review_fn = review },
@@ -74,7 +75,25 @@ fn bound_identity(definition: *const definitions.Definition) model_provider.Prov
 }
 
 fn build(raw: ?*anyopaque, alloc: Allocator, request: streams.RequestData) ![]u8 {
-    return build_for(definition_at(raw), alloc, request);
+    const definition = definition_at(raw);
+    if (!copilot.serves(definition)) return build_for(definition, alloc, request);
+    // Copilot's route is not known yet, so this body may be built again.
+    return build_shaped(definition, alloc, request);
+}
+
+/// `build_for` without replay parts another protocol recorded, told apart by
+/// their shape: Chat Completions keeps an object, the others a list.
+fn build_shaped(definition: *const definitions.Definition, alloc: Allocator, request: streams.RequestData) ![]u8 {
+    const messages = try alloc.dupe(types.ChatMessage, request.messages);
+    defer alloc.free(messages);
+    const opening: u8 = if (definition.protocol == .@"openai-chat-completions") '{' else '[';
+    for (messages) |*message| {
+        const parts = std.mem.trimStart(u8, (message.provider_replay orelse continue).parts_json, " \t\r\n");
+        if (parts.len == 0 or parts[0] != opening) message.provider_replay = null;
+    }
+    var shaped = request;
+    shaped.messages = messages;
+    return build_for(definition, alloc, shaped);
 }
 
 /// The request body for `definition`, omitting replay parts recorded for
@@ -131,6 +150,18 @@ fn replay_projection(protocol: definitions.Protocol) *const fn (Allocator, ?type
         .@"openai-chat-completions" => project_replay,
         .@"openai-responses" => responses_protocol.selectReplayParts,
         .@"anthropic-messages" => anthropic_messages.project_replay,
+    };
+}
+
+/// Copilot serves its models over all three protocols, whose replay parts are
+/// told apart by their shape: Responses keeps a list, Messages one with
+/// thinking blocks, and Chat Completions an object.
+fn project_any_replay(alloc: Allocator, replay: ?types.ProviderReplay, calls: []const types.ToolCall, text: bool, reasoning: bool) !?types.ProviderReplay {
+    const parts = std.mem.trimStart(u8, (replay orelse return null).parts_json, " \t\r\n");
+    if (parts.len == 0 or parts[0] != '[') return project_replay(alloc, replay, calls, text, reasoning);
+    return responses_protocol.selectReplayParts(alloc, replay, calls, text, reasoning) catch |err| switch (err) {
+        error.InvalidProviderState => anthropic_messages.project_replay(alloc, replay, calls, text, reasoning),
+        else => err,
     };
 }
 
@@ -199,10 +230,75 @@ test "chat completions adapter binds replay to endpoint authority and wires proj
 fn stream(raw: ?*anyopaque, alloc: Allocator, request: streams.ModelRequest) !streams.Result {
     if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
     _ = try transport.tokenOf(definition_at(raw), request);
+    if (copilot.serves(definition_at(raw))) return stream_copilot(definition_at(raw), alloc, request);
     const payload = request.prepared_request_body orelse try build(raw, alloc, request.data());
     defer if (request.prepared_request_body == null) alloc.free(payload);
     const definition = definition_at(raw);
     return transport.send(alloc, definition, request, payload, consumer(definition.protocol));
+}
+
+/// Sends a Copilot request to the model and endpoint `copilot.route` finds.
+/// A body prepared for another model or protocol is built again; a review's,
+/// which carries no messages here, was already built for its route.
+fn stream_copilot(definition: *const definitions.Definition, alloc: Allocator, request: streams.ModelRequest) !streams.Result {
+    const ask = copilot.askOf(request);
+    var found = try copilot.route(alloc, definition, ask);
+    defer found.deinit(alloc);
+    const same = found.definition.protocol == definition.protocol and std.mem.eql(u8, found.model, request.model);
+    const ready = if (same or request.messages.len == 0) request.prepared_request_body else null;
+    var routed = request;
+    routed.model = found.model;
+    const payload = ready orelse try build_routed(&found, alloc, routed.data());
+    defer if (ready == null) alloc.free(payload);
+    const reader = if (found.definition.protocol == .@"openai-responses") &responses.consume_copilot else consumer(found.definition.protocol);
+    const result = try transport.sendWith(alloc, &found.definition, routed, payload, reader, found.added());
+    if (result == .failed) copilot.refused(definition, ask, result.failed.http_status);
+    return result;
+}
+
+/// The body for a routed Copilot request. The settings write an effort level
+/// the Chat Completions way, so another protocol gets its own spelling of it.
+fn build_routed(found: *const copilot.Route, alloc: Allocator, request: streams.RequestData) ![]u8 {
+    const protocol = found.definition.protocol;
+    const chosen = request.provider_options.reasoning orelse return build_shaped(&found.definition, alloc, request);
+    if (protocol == .@"openai-chat-completions") return build_shaped(&found.definition, alloc, request);
+    var arena_state: std.heap.ArenaAllocator = .init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var known = found.definition.metadata_for(request.model) orelse return build_shaped(&found.definition, alloc, request);
+    const level = known.effort(chosen.label()) orelse return build_shaped(&found.definition, alloc, request);
+    var fields: std.ArrayList(request_fragment.Field) = .empty;
+    if (protocol == .@"openai-responses") {
+        try fields.append(arena, .{ .key = "reasoning", .value_json = try arena.print("{{\"effort\":\"{s}\",\"summary\":\"auto\"}}", .{level.name}) });
+    } else {
+        try fields.append(arena, .{ .key = "thinking", .value_json = "{\"type\":\"adaptive\"}" });
+        try fields.append(arena, .{ .key = "output_config", .value_json = try arena.print("{{\"effort\":\"{s}\"}}", .{level.name}) });
+    }
+    known.id = request.model;
+    known.reasoning_efforts = &.{.{ .name = level.name, .fields = .{ .fields = fields.items } }};
+    var spelled = found.definition;
+    spelled.model_metadata = &.{known};
+    return build_shaped(&spelled, alloc, request);
+}
+
+test "a Copilot body leaves out replay parts another protocol recorded" {
+    const alloc = std.testing.allocator;
+    const definition: definitions.Definition = .{ .id = "copilot", .protocol = .@"openai-chat-completions", .base_url = "https://api.githubcopilot.com", .auth = .{ .command = &.{"vouy"} } };
+    const source: types.ProviderReplay = .{
+        .source = .{ .provider = bound_identity(&definition), .model = "auto" },
+        .parts_json = "[{\"type\":\"reasoning\",\"encrypted_content\":\"opaque\"}]",
+    };
+    const adapter = bundle(&definition).agent_stream.?;
+    const kept = (try adapter.projectReplay(alloc, source, &.{}, true, true)).?;
+    const body = try adapter.build_request_fn.?(adapter.context, alloc, .{
+        .model = "auto",
+        .messages = &.{ .{ .role = .user, .content = "hi" }, .{ .role = .assistant, .content = "answer", .provider_replay = kept }, .{ .role = .user, .content = "more" } },
+        .tool_choice = .auto,
+        .provider_options = .{},
+    });
+    defer alloc.free(body);
+    try std.testing.expect(std.mem.find(u8, body, "opaque") == null);
+    try std.testing.expect(std.mem.find(u8, body, "answer") != null);
 }
 
 /// Parses a successful streamed Chat Completions reply from `reader`,
@@ -288,6 +384,9 @@ fn declared_entries(definition: *const definitions.Definition, alloc: Allocator)
     errdefer catalog.freeModelCatalog(alloc, &entries);
     for (definition.model_metadata) |declared| {
         try append_entry(alloc, &entries, definition.metadata_for(declared.id).?);
+    }
+    if (copilot.serves(definition) and definition.model(copilot.auto_model) == null) {
+        try append_entry(alloc, &entries, definition.metadata_for(copilot.auto_model) orelse .{ .id = copilot.auto_model });
     }
     return entries;
 }
@@ -425,7 +524,15 @@ fn build_review(raw: *anyopaque, alloc: Allocator, model: []const u8, _: []const
     const context = try review_messages.pendingToolReviewContext(alloc, messages, target_id, deadline, cancel);
     debug_trace.logf("permission", "event=auto_review_pending_call_omitted reason=chat_completions_text_only target_call_id={s}", .{target_id});
     const output_limit = if (state.definition.metadata_for(model)) |metadata| @min(metadata.max_output_tokens orelse 2048, 2048) else 2048;
-    return build(@ptrCast(@constCast(state.definition)), alloc, .{ .model = model, .instructions = instructions, .messages = context, .tools = .{ .additional_functions = &.{classifier.function_schema} }, .tool_choice = .required, .provider_options = .{}, .max_output_tokens = output_limit });
+    const data: streams.RequestData = .{ .model = model, .instructions = instructions, .messages = context, .tools = .{ .additional_functions = &.{classifier.function_schema} }, .tool_choice = .required, .provider_options = .{}, .max_output_tokens = output_limit };
+    if (copilot.serves(state.definition)) {
+        var found = try copilot.route(alloc, state.definition, .{ .model = model, .messages = context, .cancel = cancel, .deadline = deadline });
+        defer found.deinit(alloc);
+        var routed = data;
+        routed.model = found.model;
+        return build_routed(&found, alloc, routed);
+    }
+    return build(@ptrCast(@constCast(state.definition)), alloc, data);
 }
 
 test "chat completions review request sends only the instruction and the user context" {

@@ -197,12 +197,39 @@ fn make_poster(video: &Path, out: &Path) -> bool {
     false
 }
 
-/// Files that run code when opened, which links must never open directly.
-pub fn is_executable(path: &Path) -> bool {
+/// What a click on a link in a reply does. The model writes the link, and what it
+/// read can have told it to.
+#[derive(Debug, PartialEq)]
+enum LinkStep {
+    Open(String),
+    Folder(PathBuf),
+    Nothing,
+}
+
+/// Web pages open, and so do files that only show something. Any other file is
+/// shown in its folder, since too many types run code to list them all. A file
+/// on another computer (`file://host/x.exe`) would run from there.
+fn link_step(url: &str) -> LinkStep {
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        return LinkStep::Open(url.to_string());
+    }
+    let Some(path) = crate::markdown::local_file_path(url).map(PathBuf::from) else { return LinkStep::Nothing };
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
-    matches!(ext.as_str(),
-        "exe" | "com" | "bat" | "cmd" | "ps1" | "psm1" | "vbs" | "vbe" | "js" | "jse" | "wsf" | "wsh" | "msi" | "msp"
-        | "scr" | "hta" | "lnk" | "reg" | "cpl" | "jar" | "app" | "command" | "sh" | "pkg" | "dmg" | "appimage" | "desktop")
+    if matches!(ext.as_str(), "html" | "htm" | "pdf" | "txt" | "md" | "csv" | "json") || kind_of(&path).is_some() {
+        LinkStep::Open(url.to_string())
+    } else {
+        LinkStep::Folder(path)
+    }
+}
+
+/// Follows a link outside the app.
+pub fn follow_link(url: &str) {
+    match link_step(url) {
+        LinkStep::Open(url) => open_external(Path::new(&url)),
+        LinkStep::Folder(path) => show_in_folder(&path),
+        LinkStep::Nothing => {}
+    }
 }
 
 /// Opens a file in the system's default app (not the file manager).
@@ -343,7 +370,18 @@ mod tests {
         assert_eq!(kind_of(Path::new("A.PNG")), Some(Kind::Image));
         assert_eq!(kind_of(Path::new("clip.mov")), Some(Kind::Video));
         assert_eq!(kind_of(Path::new("notes.txt")), None);
-        assert!(is_executable(Path::new("C:/Users/x/setup.EXE")));
-        assert!(!is_executable(Path::new("index.html")));
+    }
+
+    #[test]
+    fn a_link_never_runs_a_program() {
+        for run in ["file:///C:/Users/x/setup.EXE", "file:///C:/x/a.msc", "file:///C:/x/a.settingcontent-ms", "file:///tmp/tool", "file:///tmp/a.terminal", "file:///tmp/a.html.lnk"] {
+            assert!(matches!(link_step(run), LinkStep::Folder(_)), "{run}");
+        }
+        for none in ["file://host/share/x.exe", "file://host/share/x.html", "file:////host/share/x.exe", "ms-msdt:/id", "javascript:alert(1)", "FILE://host/x.exe"] {
+            assert_eq!(link_step(none), LinkStep::Nothing, "{none}");
+        }
+        for open in ["https://vo.uy/a.exe", "http://localhost:3000", "file:///tmp/index.html"] {
+            assert_eq!(link_step(open), LinkStep::Open(open.into()));
+        }
     }
 }

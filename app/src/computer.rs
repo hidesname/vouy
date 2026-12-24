@@ -537,29 +537,6 @@ fn list_linux_gui_apps_fallback() -> Result<Vec<String>, String> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn exec_glide_action(act: &Value) -> Result<(), String> {
-    if !crate::config::computer_use_enabled() {
-        return Err("Computer use is disabled. Enable it in Settings -> Agent & Runtime -> Computer use.".into());
-    }
-    let op = act["op"].as_str().unwrap_or("");
-    let mut req = act.clone();
-    if let Some(obj) = req.as_object_mut() {
-        obj.insert("action".into(), json!(op));
-    }
-    if let Some(mut ov) = linux_runtime::overlay_payload_for(op, &req) {
-        if let Some(label) = doing(op, &req) {
-            ov["status"] = json!(label);
-        }
-        linux_runtime::send_overlay(&ov);
-    }
-    match linux_runtime::call_daemon(&req) {
-        Ok(res) if res["ok"].as_bool() == Some(true) => Ok(()),
-        Ok(res) => Err(res["error"].as_str().unwrap_or("Linux action failed").to_string()),
-        Err(e) => Err(e),
-    }
-}
-
-#[cfg(target_os = "linux")]
 fn run_linux_single(action: &str, input: &Value) -> Value {
     if action == "hide_overlay" {
         linux_runtime::hide_overlay();
@@ -752,71 +729,49 @@ end tell"#;
                 Err(e) => json!({"ok": false, "error": e}),
             }
         }
-        "read_ui" | "read_screen" => {
-            let script = r#"
-tell application "System Events"
-  set p to first application process whose frontmost is true
-  set outList to {}
-  try
-    set uiElems to entire contents of front window of p
-    set lim to count of uiElems
-    if lim > 60 then set lim to 60
-    repeat with i from 1 to lim
-      set e to item i of uiElems
-      try
-        set nm to name of e
-        if nm is not missing value and nm is not "" then
-          set pos to position of e
-          set sz to size of e
-          set end of outList to (role of e) & "|" & nm & "|" & ((item 1 of pos) + ((item 1 of sz) / 2)) & "|" & ((item 2 of pos) + ((item 2 of sz) / 2))
-        end if
-      end try
-    end repeat
-  end try
-  set AppleScript's text item delimiters to "\n"
-  return outList as string
-end tell"#;
-            match run_macos_osascript(script) {
-                Ok(out) => {
-                    let elements: Vec<Value> = out
-                        .lines()
-                        .filter_map(|line| {
-                            let p: Vec<&str> = line.splitn(4, '|').collect();
-                            if p.len() == 4 {
-                                Some(json!({
-                                    "role": p[0],
-                                    "name": p[1],
-                                    "cx": p[2].parse::<f64>().unwrap_or(0.0).round() as i64,
-                                    "cy": p[3].parse::<f64>().unwrap_or(0.0).round() as i64
-                                }))
-                            } else {
-                                None
-                            }
-                        })
-                        .collect();
-                    json!({"ok": true, "count": elements.len(), "elements": elements})
-                }
-                Err(e) => json!({"ok": false, "error": e}),
+        "read_ui" | "read_screen" => match glide_scene() {
+            Ok(v) => {
+                let max = input["max_items"].as_u64().unwrap_or(80).clamp(1, 220) as usize;
+                let elements: Vec<Value> = v["elements"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .take(max)
+                    .map(|e| {
+                        let mut one = json!({"role": e["role"].as_str().unwrap_or_default().trim_start_matches("AX"), "name": e["name"], "cx": e["cx"], "cy": e["cy"]});
+                        if e["value"].as_str().is_some_and(|v| !v.is_empty()) {
+                            one["value"] = e["value"].clone();
+                        }
+                        if e["focused"] == true {
+                            one["focused"] = json!(true);
+                        }
+                        one
+                    })
+                    .collect();
+                json!({"ok": true, "app": v["app"], "title": v["title"], "count": elements.len(), "elements": elements})
             }
-        }
+            Err(e) => json!({"ok": false, "error": e}),
+        },
         "click_text" => {
             let needle = input["text"].as_str().unwrap_or("").trim().to_lowercase();
             if needle.is_empty() {
                 return json!({"ok": false, "error": "Missing text to click"});
             }
-            let ui = run_macos_single("read_ui", input);
-            if let Some(arr) = ui["elements"].as_array() {
-                for el in arr {
-                    if el["name"].as_str().unwrap_or("").to_lowercase().contains(&needle) {
-                        let cx = el["cx"].as_f64().unwrap_or(0.0);
-                        let cy = el["cy"].as_f64().unwrap_or(0.0);
-                        let label = crate::tf!("Clicking {what}", what = brief(el["name"].as_str().unwrap_or_default()));
-                        let act = json!({"op": "click", "x": cx, "y": cy, "label": label});
-                        if crate::preview::glide_exec_action(&act.to_string()) {
-                            return json!({"ok": true, "clicked": el, "x": cx, "y": cy});
-                        }
-                    }
+            let found = glide_scene().map(|v| v["elements"].as_array().cloned().unwrap_or_default());
+            let list = match found {
+                Ok(list) => list,
+                Err(e) => return json!({"ok": false, "error": e}),
+            };
+            let name = |e: &Value| e["name"].as_str().unwrap_or_default().to_lowercase();
+            let usable = |e: &&Value| e["role"] != "AXStaticText";
+            let hit = list.iter().filter(usable).find(|e| name(e) == needle).or_else(|| list.iter().filter(usable).find(|e| name(e).contains(&needle))).or_else(|| list.iter().find(|e| name(e).contains(&needle)));
+            if let Some(el) = hit {
+                let label = crate::tf!("Clicking {what}", what = brief(el["name"].as_str().unwrap_or_default()));
+                let act = json!({"op": "click", "x": el["cx"], "y": el["cy"], "handle": el["handle"], "label": label});
+                if crate::preview::glide_exec_action(&act.to_string()) {
+                    return json!({"ok": true, "clicked": {"role": el["role"], "name": el["name"]}, "x": el["cx"], "y": el["cy"]});
                 }
+                return json!({"ok": false, "error": needs_access()});
             }
             json!({"ok": false, "error": format!("Could not find UI element matching '{needle}'")})
         }
@@ -932,11 +887,14 @@ end tell"#;
                 obj.insert("op".into(), json!(action));
                 obj.insert("label".into(), json!(doing(action, input)));
                 obj.insert("label_named".into(), json!(crate::i18n::tr("Clicking {what}")));
+                if action == "key" && !obj.contains_key("combo") {
+                    obj.insert("combo".into(), input["text"].clone());
+                }
             }
             if crate::preview::glide_exec_action(&act.to_string()) {
                 json!({"ok": true})
             } else {
-                json!({"ok": false, "error": format!("macOS accessibility/CGEvent action '{action}' failed. Check Accessibility permissions in System Settings.")})
+                json!({"ok": false, "error": if action == "key" { format!("'{}' is not a key Vouy knows", input["combo"].as_str().or_else(|| input["text"].as_str()).unwrap_or_default()) } else { needs_access() }})
             }
         }
         "applescript" => {
@@ -950,6 +908,61 @@ end tell"#;
             }
         }
         _ => json!({"ok": false, "error": format!("Unknown computer_use action: {action}")}),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn needs_access() -> String {
+    crate::i18n::tr("Allow Vouy in System Settings, Privacy & Security, Accessibility. Then try again.")
+}
+
+/// The app in front with its controls, as fast as each system can give them.
+pub fn glide_scene() -> Result<Value, String> {
+    if !crate::config::computer_use_enabled() {
+        return Err(crate::i18n::tr("Computer use is off. Turn it on in Settings."));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let v = crate::preview::glide_query("scene", "");
+        if v["ok"] == true { Ok(v) } else { Err(needs_access()) }
+    }
+    #[cfg(target_os = "windows")]
+    let answer = windows_runtime::call_daemon(&json!({"action": "scene"}));
+    #[cfg(target_os = "linux")]
+    let answer = linux_runtime::call_daemon(&json!({"action": "scene"}));
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        let v = answer?;
+        if v["ok"] == true { Ok(v) } else { Err(v["error"].as_str().unwrap_or("Could not read the screen").to_string()) }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    Err("Computer use is not supported on this platform.".into())
+}
+
+/// Where the mouse is, to notice when the person takes it.
+pub fn mouse() -> Option<(f64, f64)> {
+    #[cfg(target_os = "macos")]
+    let v = crate::preview::glide_query("mouse", "");
+    #[cfg(target_os = "windows")]
+    let v = windows_runtime::call_daemon(&json!({"action": "mouse"})).ok()?;
+    #[cfg(target_os = "linux")]
+    let v = linux_runtime::call_daemon(&json!({"action": "mouse"})).ok()?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    let v = Value::Null;
+    Some((v["x"].as_f64()?, v["y"].as_f64()?))
+}
+
+pub fn has_app(name: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    return crate::preview::glide_query("has_app", name)["ok"] == true;
+    #[cfg(target_os = "windows")]
+    return windows_runtime::call_daemon(&json!({"action": "has_app", "app": name})).is_ok_and(|v| v["ok"] == true);
+    #[cfg(target_os = "linux")]
+    return linux_runtime::call_daemon(&json!({"action": "has_app", "app": name})).is_ok_and(|v| v["ok"] == true);
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = name;
+        false
     }
 }
 
@@ -1035,7 +1048,7 @@ fn run_single(action: &str, input: &Value) -> Value {
     }
     #[cfg(target_os = "macos")]
     {
-        if action != "hide_overlay" {
+        if !matches!(action, "hide_overlay" | "click" | "double_click" | "right_click" | "middle_click" | "move" | "drag") {
             crate::preview::glide_exec_action(&json!({"op": "activity", "label": doing(action, input)}).to_string());
         }
         run_macos_single(action, input)
@@ -1047,7 +1060,7 @@ fn run_single(action: &str, input: &Value) -> Value {
     }
 }
 
-fn run_batch(input: &Value) -> Value {
+fn run_batch(input: &Value, agent: bool) -> Value {
     let Some(steps) = input["actions"].as_array() else {
         return json!({"ok": false, "error": "batch requires an 'actions' array of step objects"});
     };
@@ -1067,7 +1080,7 @@ fn run_batch(input: &Value) -> Value {
             }
             continue;
         }
-        let res = run_single(act, step);
+        let res = if agent { commands_blocked(act, step) } else { None }.unwrap_or_else(|| run_single(act, step));
         let ok = res["ok"].as_bool().unwrap_or(false);
         results.push(json!({"step": idx, "action": act, "result": res}));
         if !ok {
@@ -1080,16 +1093,61 @@ fn run_batch(input: &Value) -> Value {
     json!({"ok": all_ok, "count": results.len(), "results": results})
 }
 
+/// Whether text typed here would run as a command.
+fn runs_commands(app: &str) -> bool {
+    let low = app.to_lowercase();
+    ["terminal", "iterm", "warp", "ghostty", "kitty", "alacritty", "wezterm", "konsole", "xterm", "tilix", "powershell", "pwsh", "cmd", "script editor", "vouy"].iter().any(|a| low.contains(a))
+}
+
+/// Commands go through the shell tool, which asks. A terminal window must not be a way around it.
+fn commands_blocked(action: &str, input: &Value) -> Option<Value> {
+    let run_box = action == "key" && {
+        let combo = input["combo"].as_str().or(input["keys"].as_str()).or(input["key"].as_str()).unwrap_or_default().to_lowercase();
+        ["win+r", "super+r", "meta+r", "alt+f2"].contains(&combo.replace(' ', "").as_str())
+    };
+    let writes = matches!(action, "type" | "key" | "middle_click");
+    if !run_box && !(writes && glide_scene().is_ok_and(|s| runs_commands(s["app"].as_str().unwrap_or_default()))) {
+        return None;
+    }
+    Some(json!({"ok": false, "error": "Computer use does not type into terminals. Run commands with the shell tool."}))
+}
+
+/// For Glide, which asks by itself before Return in a terminal.
 pub fn run(action: &str, input: &Value) -> Value {
+    start(action, input, false)
+}
+
+/// For the agent's computer tool.
+pub fn run_for_agent(action: &str, input: &Value) -> Value {
+    start(action, input, true)
+}
+
+fn start(action: &str, input: &Value, agent: bool) -> Value {
     if !crate::config::computer_use_enabled() {
         return json!({"ok": false, "error": "Computer use is disabled. Enable it in Settings -> Agent & Runtime -> Computer use."});
     }
-    if action == "batch" { run_batch(input) } else { run_single(action, input) }
+    if action == "batch" {
+        return run_batch(input, agent);
+    }
+    if agent && let Some(no) = commands_blocked(action, input) {
+        return no;
+    }
+    run_single(action, input)
 }
 
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn a_terminal_is_no_way_around_permission() {
+        for app in ["Terminal", "iTerm2", "WindowsTerminal", "powershell", "cmd", "gnome-terminal-server", "Script Editor"] {
+            assert!(super::runs_commands(app), "{app}");
+        }
+        assert!(!super::runs_commands("Safari") && !super::runs_commands("Notes"));
+        assert!(super::commands_blocked("key", &json!({"combo": "Win+R"})).is_some());
+        assert!(super::commands_blocked("scroll", &json!({"dy": 3})).is_none());
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -1139,7 +1197,7 @@ mod tests {
 
     #[test]
     fn batch_runs_wait_steps_without_a_desktop_daemon() {
-        let res = super::run_batch(&json!({"actions": [{"action": "wait", "ms": 10}, {"action": "wait", "ms": 0}]}));
+        let res = super::run_batch(&json!({"actions": [{"action": "wait", "ms": 10}, {"action": "wait", "ms": 0}]}), true);
         assert_eq!(res["ok"], true);
         assert_eq!(res["count"], 2);
         assert_eq!(res["results"][1]["result"]["waited_ms"], 10);
@@ -1147,7 +1205,7 @@ mod tests {
 
     #[test]
     fn batch_rejects_missing_actions_array() {
-        let res = super::run_batch(&json!({}));
+        let res = super::run_batch(&json!({}), true);
         assert_eq!(res["ok"], false);
     }
 }

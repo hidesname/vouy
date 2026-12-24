@@ -54,6 +54,16 @@ pub struct TextInput {
     masked: bool,
     scroll_x: Pixels,
     colored: Option<fn(&str) -> Vec<Range<usize>>>,
+    caret_since: std::time::Instant,
+    caret_at: (usize, usize),
+    caret_tick: Option<gpui::Task<()>>,
+}
+
+/// The caret shows for this long, then hides for as long.
+const BLINK: std::time::Duration = std::time::Duration::from_millis(530);
+
+fn caret_shown(since: std::time::Duration) -> bool {
+    (since.as_millis() / BLINK.as_millis()).is_multiple_of(2)
 }
 
 pub enum InputEvent {
@@ -132,6 +142,9 @@ impl TextInput {
             masked: false,
             scroll_x: px(0.),
             colored: None,
+            caret_since: std::time::Instant::now(),
+            caret_at: (0, 0),
+            caret_tick: None,
         }
     }
 
@@ -430,6 +443,34 @@ impl TextInput {
         self.selection_reversed = false;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify()
+    }
+
+    /// Whether the caret is in its visible half. Typing or moving starts it over,
+    /// and it only ticks in the field that has the keyboard.
+    fn blink(&mut self, active: bool, cx: &mut Context<Self>) -> bool {
+        if !active {
+            self.caret_tick = None;
+            self.caret_at = (usize::MAX, 0);
+            return false;
+        }
+        let at = (self.cursor_offset(), self.content.len());
+        if at != self.caret_at {
+            self.caret_at = at;
+            self.caret_since = std::time::Instant::now();
+            self.caret_tick = None;
+        }
+        let since = self.caret_since.elapsed();
+        if self.caret_tick.is_none() {
+            let left = BLINK.as_millis() - since.as_millis() % BLINK.as_millis();
+            self.caret_tick = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(left as u64 + 5)).await;
+                let _ = this.update(cx, |input, cx| {
+                    input.caret_tick = None;
+                    cx.notify();
+                });
+            }));
+        }
+        caret_shown(since)
     }
 
     fn cursor_offset(&self) -> usize {
@@ -863,7 +904,7 @@ impl Element for TextElement {
             if input.multiline || line.width <= bounds.size.width { scroll_x = px(0.); }
             if selected_range.is_empty() {
                 let y = bounds.top() + px((cursor_row - first) as f32 * 22.);
-                caret = Some(fill(Bounds::new(point(bounds.left() + x - scroll_x, y), size(px(2.), px(22.))), cx.global::<Theme>().text));
+                caret = Some(fill(Bounds::new(point(bounds.left() + x - scroll_x, y + px(2.)), size(px(1.5), px(18.))), cx.global::<Theme>().text));
             }
         }
         // Keeps the caret off the first letter of the placeholder.
@@ -926,9 +967,9 @@ impl Element for TextElement {
             let _ = line.paint(pos, window.line_height(), gpui::TextAlign::Left, None, window, cx);
         }
 
-        if focus_handle.is_focused(window)
-            && let Some(cursor) = prepaint.cursor.take()
-        {
+        let blinks = focus_handle.is_focused(window) && window.is_window_active();
+        let shown = self.input.update(cx, |input, cx| input.blink(blinks, cx));
+        if shown && let Some(cursor) = prepaint.cursor.take() {
             window.paint_quad(cursor);
         }
 
@@ -985,7 +1026,14 @@ impl Render for TextInput {
 
 #[cfg(test)]
 mod tests {
-    use super::{cursor_row, pieces, row_ranges};
+    use super::{BLINK, caret_shown, cursor_row, pieces, row_ranges};
+
+    #[test]
+    fn the_caret_blinks() {
+        assert!(caret_shown(std::time::Duration::ZERO));
+        assert!(!caret_shown(BLINK));
+        assert!(caret_shown(BLINK * 2));
+    }
 
     #[test]
     fn a_row_is_cut_at_colors_and_underlines() {

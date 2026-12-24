@@ -5,26 +5,6 @@ import AVFoundation
 import CoreGraphics
 import Foundation
 
-private func blueSweep(_ bounds: CGRect, vertical: Bool = false) -> CAGradientLayer {
-    let wave = CAGradientLayer()
-    wave.frame = bounds
-    wave.startPoint = .zero
-    wave.endPoint = CGPoint(x: vertical ? 0 : 1, y: vertical ? 1 : 0)
-    wave.colors = [NSColor.systemBlue, .systemCyan, .systemBlue].map { $0.cgColor }
-    wave.locations = [0, 0.5, 1]
-    if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-        let drift = CABasicAnimation(keyPath: "locations")
-        drift.fromValue = [-0.5, -0.1, 0.5]
-        drift.toValue = [0.5, 1.1, 1.5]
-        drift.duration = 1.4
-        drift.autoreverses = true
-        drift.repeatCount = .infinity
-        drift.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        wave.add(drift, forKey: "sweep")
-    }
-    return wave
-}
-
 private struct GlideAnnotation {
     let kind: String
     let x: CGFloat
@@ -37,40 +17,6 @@ private struct GlideAnnotation {
 
 private final class GlideAnnotationCanvas: NSView {
     var items: [GlideAnnotation] = []
-
-    func illuminate() {
-        wantsLayer = true
-        guard let layer else { return }
-        layer.sublayers?.forEach { if $0.name == "edge" { $0.removeFromSuperlayer() } }
-        let w = bounds.width, h = bounds.height
-        for (i, frame) in [CGRect(x:0,y:0,width:w,height:32), CGRect(x:w-32,y:0,width:32,height:h),
-                           CGRect(x:0,y:h-32,width:w,height:32), CGRect(x:0,y:0,width:32,height:h)].enumerated() {
-            let edge = CAGradientLayer()
-            edge.name = "edge"
-            edge.frame = frame
-            edge.colors = [NSColor.systemBlue.withAlphaComponent(0.96).cgColor,
-                           NSColor.cyan.withAlphaComponent(0.36).cgColor, NSColor.clear.cgColor]
-            edge.locations = [0, 0.23, 1]
-            let start = [CGPoint(x:0.5,y:0), CGPoint(x:1,y:0.5), CGPoint(x:0.5,y:1), CGPoint(x:0,y:0.5)][i]
-            edge.startPoint = start
-            edge.endPoint = CGPoint(x:1-start.x,y:1-start.y)
-            let sweep = blueSweep(frame, vertical: i % 2 == 1)
-            sweep.name = "edge"
-            edge.frame = sweep.bounds
-            sweep.mask = edge
-            layer.addSublayer(sweep)
-            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                let pulse = CABasicAnimation(keyPath:"opacity")
-                pulse.fromValue = 0.72
-                pulse.toValue = 1
-                pulse.duration = 1.25
-                pulse.autoreverses = true
-                pulse.repeatCount = .infinity
-                pulse.timeOffset = Double(i) * 0.625
-                edge.add(pulse, forKey:"wave")
-            }
-        }
-    }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
@@ -118,15 +64,13 @@ private final class GlideAnnotationCanvas: NSView {
     }
 }
 
-/// Vouy's own pointer: a blue arrow with a soft white edge, and a small round
-/// badge that grows into a label with what it is doing. Its origin is the tip.
+/// Vouy's own pointer: a soft rounded arrow with a white edge. A label sits
+/// beside it only while there is something to say. Its origin is the tip.
 private final class VouyPointer: CALayer {
     private static let blue = NSColor(srgbRed: 0.18, green: 0.48, blue: 1, alpha: 1).cgColor
-    private static let pale = NSColor(srgbRed: 0.82, green: 0.91, blue: 1, alpha: 1).cgColor
+    private let edge = CAShapeLayer()
     private let arrow = CAShapeLayer()
     private let tag = CALayer()
-    private let badge = CATextLayer()
-    private let badgeBack = CALayer()
     private let words = CATextLayer()
     private let still = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     private(set) var text = ""
@@ -134,42 +78,35 @@ private final class VouyPointer: CALayer {
     init(scale: CGFloat) {
         super.init()
         let quiet: [String: CAAction] = ["position": NSNull(), "bounds": NSNull(), "contents": NSNull(), "hidden": NSNull(), "opacity": NSNull(), "sublayers": NSNull()]
-        for l in [self, arrow, tag, badge, badgeBack, words] { l.actions = quiet }
+        for l in [self, edge, arrow, tag, words] { l.actions = quiet }
         let p = CGMutablePath()
-        p.move(to: CGPoint(x: 1, y: -1))
-        p.addLine(to: CGPoint(x: 7.2, y: -20.5))
-        p.addQuadCurve(to: CGPoint(x: 9.6, y: -20.6), control: CGPoint(x: 8.3, y: -23))
-        p.addLine(to: CGPoint(x: 12.6, y: -13.4))
-        p.addLine(to: CGPoint(x: 19.9, y: -10.2))
-        p.addQuadCurve(to: CGPoint(x: 19.8, y: -7.8), control: CGPoint(x: 22.2, y: -8.9))
+        p.move(to: CGPoint(x: 5.5, y: -5.5))
+        p.addLine(to: CGPoint(x: 22, y: -11.5))
+        p.addLine(to: CGPoint(x: 14.5, y: -14.5))
+        p.addLine(to: CGPoint(x: 11.5, y: -22))
         p.closeSubpath()
-        arrow.path = p
-        arrow.fillColor = Self.blue
-        arrow.strokeColor = NSColor.white.cgColor
-        arrow.lineWidth = 2.6
-        arrow.lineJoin = .round
-        arrow.contentsScale = scale
+        for (layer, color, width) in [(edge, NSColor.white.cgColor, CGFloat(13)), (arrow, Self.blue, CGFloat(7.5))] {
+            layer.path = p
+            layer.fillColor = color
+            layer.strokeColor = color
+            layer.lineWidth = width
+            layer.lineJoin = .round
+            layer.contentsScale = scale
+        }
+        edge.shadowColor = NSColor.black.cgColor
+        edge.shadowOpacity = 0.22
+        edge.shadowRadius = 3
+        edge.shadowOffset = CGSize(width: 0, height: -1)
         tag.backgroundColor = Self.blue
         tag.cornerRadius = 12
-        badgeBack.backgroundColor = Self.pale
-        badgeBack.cornerRadius = 9
-        badgeBack.frame = CGRect(x: 3, y: 3, width: 18, height: 18)
-        badge.string = "V"
-        badge.font = NSFont.systemFont(ofSize: 11, weight: .bold)
-        badge.fontSize = 11
-        badge.foregroundColor = Self.blue
-        badge.alignmentMode = .center
-        badge.frame = CGRect(x: 3, y: 4.5, width: 18, height: 14)
         words.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
         words.fontSize = 12
         words.foregroundColor = NSColor.white.cgColor
         words.truncationMode = .end
-        badge.contentsScale = scale
         words.contentsScale = scale
-        tag.addSublayer(badgeBack)
-        tag.addSublayer(badge)
         tag.addSublayer(words)
         addSublayer(tag)
+        addSublayer(edge)
         addSublayer(arrow)
     }
 
@@ -179,17 +116,15 @@ private final class VouyPointer: CALayer {
     /// Puts the label on the side where there is room.
     func say(_ next: String, at tip: CGPoint, in area: CGSize) {
         text = next
-        var width: CGFloat = 24
-        if !next.isEmpty {
-            let size = (next as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold)])
-            let w = min(240, ceil(size.width) + 2)
-            words.string = next
-            words.frame = CGRect(x: 26, y: 4.5, width: w, height: 15)
-            width = 26 + w + 9
-        }
-        words.isHidden = next.isEmpty
-        let x: CGFloat = tip.x + 18 + width > area.width ? -width - 4 : 17
-        let y: CGFloat = tip.y - 42 < 0 ? 8 : -42
+        tag.isHidden = next.isEmpty
+        guard !next.isEmpty else { return }
+        let size = (next as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold)])
+        let w = min(240, ceil(size.width) + 2)
+        words.string = next
+        words.frame = CGRect(x: 11, y: 4.5, width: w, height: 15)
+        let width = w + 22
+        let x: CGFloat = tip.x + 26 + width > area.width ? -width - 6 : 26
+        let y: CGFloat = tip.y - 50 < 0 ? 8 : -48
         tag.frame = CGRect(x: x, y: y, width: width, height: 24)
     }
 
@@ -243,7 +178,6 @@ private final class GlideAnnotationOverlay {
         w.isOpaque = false
         w.backgroundColor = .clear
         w.ignoresMouseEvents = true
-        w.sharingType = .none
         w.level = .screenSaver
         w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         let c = GlideAnnotationCanvas(frame: NSRect(origin: .zero, size: screen.frame.size))
@@ -262,8 +196,7 @@ private final class GlideAnnotationOverlay {
             win.setFrame(screen.frame, display: false)
             c.frame = NSRect(origin: .zero, size: screen.frame.size)
         }
-        if !win.isVisible { c.illuminate() }
-        GlideHUDController.shared.showActivity()
+        c.wantsLayer = true
         win.orderFrontRegardless()
         clearTimer?.invalidate()
         clearTimer = Timer.scheduledTimer(withTimeInterval: 8, repeats: false) { [weak self] _ in self?.lower() }
@@ -274,11 +207,9 @@ private final class GlideAnnotationOverlay {
         clearTimer?.invalidate()
         canvas?.items.removeAll()
         canvas?.needsDisplay = true
-        canvas?.layer?.sublayers?.filter { $0.name == "edge" }.forEach { $0.removeFromSuperlayer() }
         pointer?.removeFromSuperlayer()
         pointer = nil
         window?.orderOut(nil)
-        GlideHUDController.shared.endActivity()
     }
 
     /// Moves Vouy's pointer. Without a place it stays, or starts at the mouse.
@@ -321,6 +252,7 @@ private final class GlideAnnotationOverlay {
     /// never sees it. Returns once it is gone.
     func setCapturing(_ on: Bool) {
         let work = {
+            GlideHUDController.shared.fade(on)
             guard let win = self.window else { return }
             win.alphaValue = on ? 0 : 1
             win.displayIfNeeded()
@@ -338,38 +270,137 @@ private final class GlideAnnotationOverlay {
 }
 
 private final class GlideHUDPanel: NSPanel {
-    override var canBecomeKey: Bool { true }
+    var takesKeys = true
+    override var canBecomeKey: Bool { takesKeys }
     override var canBecomeMain: Bool { false }
 }
 
+/// Small bars that follow the voice, or breathe while Vouy works.
+private final class GlideWave: NSView {
+    var press: (() -> Void)?
+    private var bars: [CALayer] = []
+    private var phase: Double = 0
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        for _ in 0..<5 {
+            let bar = CALayer()
+            bar.cornerRadius = 1.25
+            layer?.addSublayer(bar)
+            bars.append(bar)
+        }
+        show(level: 0, on: false, busy: false)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func show(level: Float, on: Bool, busy: Bool) {
+        phase += 0.55
+        let still = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(still ? 0 : 0.12)
+        for (i, bar) in bars.enumerated() {
+            var h: CGFloat = 3
+            if busy && !still {
+                h = 7 + 5 * CGFloat(sin(phase + Double(i) * 0.9))
+            } else if on {
+                let shape: [CGFloat] = [0.5, 0.85, 1, 0.8, 0.45]
+                h = 5 + 13 * CGFloat(min(1, max(0, level * 2.2))) * shape[i]
+            }
+            bar.backgroundColor = NSColor.white.withAlphaComponent(on || busy ? 0.95 : 0.4).cgColor
+            bar.frame = CGRect(x: 4 + CGFloat(i) * 4.5, y: (bounds.height - h) / 2, width: 2.5, height: h)
+        }
+        CATransaction.commit()
+    }
+
+    override func mouseDown(with event: NSEvent) { press?() }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .button }
+    override func accessibilityPerformPress() -> Bool { press?(); return true }
+}
+
+/// The small dark pill at the top of the screen.
 private final class GlideHUDController: NSObject, NSTextFieldDelegate {
     static let shared = GlideHUDController()
+    private static let width: CGFloat = 340
+    private static let bar: CGFloat = 44
     private let lock = NSLock()
     private var events: [String] = []
+    private var isOpen = false
     private var panel: GlideHUDPanel?
-    private var mic: NSButton?
-    private var compact = false
-    private var running = false
-    private var activity: CAGradientLayer?
-    private var menuButton: NSButton?
-    private var labels = [String:String]()
+    private var row: NSView?
+    private var field: NSTextField?
+    private var wave: GlideWave?
+    private var more: NSButton?
+    private var main: NSButton?
+    private var answer: NSTextField?
+    private var go: NSButton?
+    private var labels = [String: String]()
     private var models = [String]()
     private var selectedModel = ""
     private var dictating = false
-    private var glassContent: NSView?
+    private var flags: Int32 = 0
+    private var shownIcon = ""
+    private var lastTranscript = ""
+    private var escMonitors: [Any] = []
+    private var lastEsc: TimeInterval = 0
+
+    private var busy: Bool { flags & 2 != 0 || flags & 4 != 0 }
+    private var asking: Bool { flags & 32 != 0 }
 
     private func label(_ key: String) -> String { labels[key] ?? key }
 
+    private func pushEvent(_ dict: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: dict), let s = String(data: data, encoding: .utf8) else { return }
+        lock.lock()
+        events.append(s)
+        lock.unlock()
+    }
+
+    func popEvent() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return events.isEmpty ? nil : events.removeFirst()
+    }
+
+    func openState() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isOpen
+    }
+
+    private func setOpen(_ on: Bool) {
+        lock.lock()
+        isOpen = on
+        lock.unlock()
+    }
+
+    func fade(_ away: Bool) { panel?.alphaValue = away ? 0 : 1 }
+
+    /// Gives the keyboard back to the app behind, so typed text lands there.
+    func releaseKeys() {
+        guard let panel, panel.isKeyWindow else { return }
+        panel.makeFirstResponder(nil)
+        panel.takesKeys = false
+        panel.orderOut(nil)
+        panel.orderFrontRegardless()
+        panel.takesKeys = true
+    }
+
+    // MARK: menu
+
     @objc private func toggleDictation() {
         dictating.toggle()
-        inputField?.isEditable = !dictating
-        if dictating { panel?.makeFirstResponder(nil) }
-        if !dictating { inputField?.stringValue = "" }
+        field?.isEditable = !dictating
+        if dictating { panel?.makeFirstResponder(nil) } else { field?.stringValue = "" }
         pushEvent(["type": "dictation", "enabled": dictating])
     }
 
     @objc private func copyText() {
-        let text = inputField?.stringValue ?? ""
+        let said = answer?.stringValue ?? ""
+        let text = said.isEmpty ? field?.stringValue ?? "" : said
         guard !text.isEmpty else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
@@ -380,7 +411,14 @@ private final class GlideHUDController: NSObject, NSTextFieldDelegate {
         pushEvent(["type": "model", "model": selectedModel])
     }
 
-    func makeMenu() -> NSMenu {
+    @objc private func closeAll() {
+        if busy { pushEvent(["type": "stop"]) }
+        hide()
+        pushEvent(["type": "close"])
+    }
+
+    @objc private func showMenu() {
+        guard let button = more else { return }
         let menu = NSMenu()
         menu.autoenablesItems = false
         func item(_ name: String, _ symbol: String, _ action: Selector?) -> NSMenuItem {
@@ -399,298 +437,249 @@ private final class GlideHUDController: NSObject, NSTextFieldDelegate {
             choices.addItem(option)
         }
         model.submenu = choices
-        menu.addItem(.separator())
         item("Dictation", "text.cursor", #selector(toggleDictation)).state = dictating ? .on : .off
-        item("Copy", "doc.on.doc", #selector(copyText)).isEnabled = !(inputField?.stringValue.isEmpty ?? true)
+        _ = item("Copy", "doc.on.doc", #selector(copyText))
         menu.addItem(.separator())
-        _ = item(compact ? "Expand" : "Collapse", compact ? "arrow.up.left.and.arrow.down.right" : "arrow.down.right.and.arrow.up.left", #selector(toggleSize))
-        return menu
+        _ = item("Close", "xmark", #selector(closeAll))
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -6), in: button)
     }
 
-    @objc private func showMenu() {
-        guard let button = menuButton else { return }
-        makeMenu().popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.maxY + 6), in: button)
-    }
-    private var lastFlags: Int32 = -1
+    // MARK: building
 
-    func showActivity() {
-        guard activity == nil, let view = glassContent, panel?.isVisible == true else { return }
-        let wave = blueSweep(view.bounds)
-        wave.opacity = 0.32
-        let mask = CAShapeLayer()
-        func crest(_ rise: CGFloat) -> CGPath {
-            let path = CGMutablePath()
-            let w = view.bounds.width
-            path.move(to: .zero)
-            path.addLine(to: CGPoint(x: 0, y: 24))
-            path.addCurve(to: CGPoint(x: w, y: 24), control1: CGPoint(x: w * 0.34, y: 24 + rise), control2: CGPoint(x: w * 0.66, y: 24 - rise))
-            path.addLine(to: CGPoint(x: w, y: 0))
-            path.closeSubpath()
-            return path
-        }
-        mask.path = crest(30)
-        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            let swing = CABasicAnimation(keyPath: "path")
-            swing.fromValue = crest(48)
-            swing.toValue = crest(-48)
-            swing.duration = 1.1
-            swing.autoreverses = true
-            swing.repeatCount = .infinity
-            swing.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            mask.add(swing, forKey: "crest")
-        }
-        wave.mask = mask
-        wave.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-        view.layer?.insertSublayer(wave, at: 0)
-        activity = wave
-    }
-
-    func endActivity() {
-        activity?.removeFromSuperlayer()
-        activity = nil
-    }
-
-    @objc private func toggleSize() {
-        guard let panel else { return }
-        compact.toggle()
-        let width: CGFloat = compact ? 138 : 510
-        var frame = panel.frame
-        frame.origin.x = frame.midX - width / 2
-        frame.size.width = width
-        if let visible = panel.screen?.visibleFrame {
-            frame.origin.x = max(visible.minX, min(frame.minX, visible.maxX - width))
-        }
-        inputField?.isHidden = compact
-        menuButton?.setFrameOrigin(NSPoint(x: width - 68, y: 9))
-        screenBtn?.setFrameOrigin(NSPoint(x: width - 98, y: 9))
-        stopBtn?.setFrameOrigin(NSPoint(x: width - 36, y: 9))
-        let active = activity != nil
-        endActivity()
-        panel.setFrame(frame, display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
-        if active { showActivity() }
-    }
-    private var inputField: NSTextField?
-
-    private var screenBtn: NSButton?
-    private var stopBtn: NSButton?
-    private var globalEscMonitor: Any?
-    private var lastEscTime: TimeInterval = 0
-    private var lastTranscript: String = ""
-    private var isOpen: Bool = false
-
-    private func pushEvent(_ dict: [String: Any]) {
-        guard let data = try? JSONSerialization.data(withJSONObject: dict),
-              let s = String(data: data, encoding: .utf8) else { return }
-        lock.lock()
-        events.append(s)
-        lock.unlock()
-    }
-
-    func popEvent() -> String? {
-        lock.lock()
-        defer { lock.unlock() }
-        if events.isEmpty { return nil }
-        return events.removeFirst()
-    }
-
-    func openState() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return isOpen
-    }
-
-    private func buildPanel() {
+    private func build() {
         if panel != nil { return }
-        let width: CGFloat = 510
-        let height: CGFloat = 46
-        let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let origin = NSPoint(x: screenFrame.midX - width * 0.5, y: screenFrame.minY + 34)
-
-        let p = GlideHUDPanel(
-            contentRect: NSRect(origin: origin, size: NSSize(width: width, height: height)),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
+        let w = Self.width, h = Self.bar
+        let area = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let p = GlideHUDPanel(contentRect: NSRect(x: area.midX - w / 2, y: area.maxY - h - 10, width: w, height: h), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.appearance = NSAppearance(named: .darkAqua)
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = true
-        p.level = .floating
+        p.level = .statusBar
+        p.becomesKeyOnlyIfNeeded = true
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         p.isMovableByWindowBackground = true
 
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
-        container.wantsLayer = true
-        container.layer?.cornerRadius = height * 0.5
-        container.layer?.masksToBounds = true
+        let back = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: w, height: h))
+        back.material = .hudWindow
+        back.blendingMode = .behindWindow
+        back.state = .active
+        back.wantsLayer = true
+        back.layer?.cornerRadius = h / 2
+        back.layer?.masksToBounds = true
+        let shade = NSView(frame: back.bounds)
+        shade.wantsLayer = true
+        shade.layer?.backgroundColor = NSColor(white: 0.05, alpha: 0.62).cgColor
+        shade.autoresizingMask = [.width, .height]
+        back.addSubview(shade)
 
-        let content = NSView(frame: container.bounds)
-        content.autoresizingMask = [.width, .height]
-        content.wantsLayer = true
-        glassContent = content
-        if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView(frame: container.bounds)
-            glass.style = .clear
-            glass.cornerRadius = height / 2
-            glass.autoresizingMask = [.width, .height]
-            glass.contentView = content
-            container.addSubview(glass)
-        } else {
-            let effect = NSVisualEffectView(frame: container.bounds)
-            effect.material = .hudWindow
-            effect.blendingMode = .behindWindow
-            effect.state = .active
-            effect.autoresizingMask = [.width, .height]
-            effect.addSubview(content)
-            container.addSubview(effect)
-        }
-        func control(_ x: CGFloat, _ symbol: String, _ title: String, _ action: Selector) -> NSButton {
-            let button = NSButton(frame: NSRect(x: x, y: 9, width: 28, height: 28))
-            button.title = ""
-            button.isBordered = false
-            button.imagePosition = .imageOnly
-            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
-            button.symbolConfiguration = .init(pointSize: 14, weight: .medium)
-            button.target = self
-            button.action = action
-            button.toolTip = title
-            content.addSubview(button)
-            return button
-        }
-        mic = control(10, "waveform", "Voice", #selector(onToggleVoice))
-        screenBtn = control(width - 98, "display", "Screen", #selector(onToggleScreen))
-        menuButton = control(width - 68, "ellipsis", "More", #selector(showMenu))
-        stopBtn = control(width - 36, "xmark", "Close", #selector(onCloseOrStop))
+        let row = NSView(frame: back.bounds)
+        back.addSubview(row)
 
-        let field = NSTextField(frame: NSRect(x: 46, y: 13, width: width - 150, height: 20))
+        let field = NSTextField(frame: NSRect(x: 18, y: 12.5, width: w - 18 - 108, height: 19))
         field.isBordered = false
         field.drawsBackground = false
         field.focusRingType = .none
-        field.font = NSFont.systemFont(ofSize: 13.5, weight: .medium)
-        field.placeholderString = "Glide"
+        field.font = .systemFont(ofSize: 14, weight: .medium)
+        field.textColor = .white
+        field.cell?.isScrollable = true
+        field.cell?.lineBreakMode = .byTruncatingTail
         field.delegate = self
         field.target = self
-        field.action = #selector(onSubmitText)
-        content.addSubview(field)
-        p.contentView = container
-        panel = p
-        inputField = field
+        field.action = #selector(submit)
+        row.addSubview(field)
+
+        let more = NSButton(frame: NSRect(x: w - 104, y: 8, width: 28, height: 28))
+        more.title = ""
+        more.isBordered = false
+        more.imagePosition = .imageOnly
+        more.image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: nil)
+        more.symbolConfiguration = .init(pointSize: 13, weight: .semibold)
+        more.contentTintColor = NSColor.white.withAlphaComponent(0.6)
+        more.target = self
+        more.action = #selector(showMenu)
+        row.addSubview(more)
+
+        let wave = GlideWave(frame: NSRect(x: w - 74, y: 8, width: 30, height: 28))
+        wave.press = { [weak self] in self?.pushEvent(["type": "toggle_voice"]) }
+        row.addSubview(wave)
+
+        let main = NSButton(frame: NSRect(x: w - 38, y: 7, width: 30, height: 30))
+        main.title = ""
+        main.isBordered = false
+        main.imagePosition = .imageOnly
+        main.wantsLayer = true
+        main.layer?.backgroundColor = NSColor.white.cgColor
+        main.layer?.cornerRadius = 15
+        main.contentTintColor = .black
+        main.target = self
+        main.action = #selector(pressMain)
+        row.addSubview(main)
+
+        let answer = NSTextField(wrappingLabelWithString: "")
+        answer.font = .systemFont(ofSize: 13)
+        answer.textColor = NSColor.white.withAlphaComponent(0.92)
+        answer.maximumNumberOfLines = 7
+        answer.isSelectable = true
+        answer.isHidden = true
+        back.addSubview(answer)
+
+        let go = NSButton(title: "", target: self, action: #selector(allow))
+        go.isBordered = false
+        go.wantsLayer = true
+        go.layer?.backgroundColor = NSColor.white.cgColor
+        go.layer?.cornerRadius = 14
+        go.isHidden = true
+        back.addSubview(go)
+
+        p.contentView = back
+        (panel, self.row, self.field, self.more, self.wave, self.main, self.answer, self.go) = (p, row, field, more, wave, main, answer, go)
     }
 
+    /// The pill stays where it is and grows down when there is an answer.
+    private func layout() {
+        guard let panel, let answer, let go, let row else { return }
+        let w = Self.width
+        let text = answer.stringValue
+        var extra: CGFloat = 0
+        if !text.isEmpty {
+            let size = answer.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: w - 36, height: 200)) ?? .zero
+            let line = ceil(min(size.height, 126))
+            let foot: CGFloat = asking ? 38 : 0
+            extra = line + 14 + foot
+            answer.frame = NSRect(x: 18, y: 14 + foot, width: w - 36, height: line)
+        }
+        answer.isHidden = text.isEmpty
+        go.isHidden = !asking || text.isEmpty
+        if !go.isHidden {
+            go.attributedTitle = NSAttributedString(string: label("Continue"), attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .medium), .foregroundColor: NSColor.black])
+            let gw = ceil(go.attributedTitle.size().width) + 28
+            go.frame = NSRect(x: w - gw - 12, y: 10, width: gw, height: 28)
+        }
+        let height = Self.bar + extra
+        row.frame = NSRect(x: 0, y: extra, width: w, height: Self.bar)
+        var frame = panel.frame
+        guard abs(frame.height - height) > 0.5 else { return }
+        frame.origin.y = frame.maxY - height
+        frame.size.height = height
+        panel.setFrame(frame, display: true)
+        panel.invalidateShadow()
+    }
+
+    private func setIcon() {
+        let typed = !(field?.stringValue.trimmingCharacters(in: .whitespaces).isEmpty ?? true)
+        let next = busy || asking ? "stop.fill" : typed && !dictating ? "arrow.up" : "xmark"
+        guard next != shownIcon else { return }
+        shownIcon = next
+        let name = label(next == "stop.fill" ? "Stop" : next == "xmark" ? "Close" : "Send")
+        main?.image = NSImage(systemSymbolName: next, accessibilityDescription: name)
+        main?.symbolConfiguration = .init(pointSize: next == "stop.fill" ? 11 : 13, weight: .bold)
+        main?.toolTip = name
+    }
+
+    // MARK: what the app calls
+
     func show(modelsJson: String, selected: String) {
-        lock.lock()
-        isOpen = true
-        lock.unlock()
+        setOpen(true)
         DispatchQueue.main.async {
-            self.buildPanel()
+            self.build()
             self.updateModels(modelsJson: modelsJson, selected: selected)
+            self.flags = 0
+            self.answer?.stringValue = ""
+            self.layout()
+            self.setIcon()
             self.panel?.orderFrontRegardless()
-            self.lastFlags = -1
-            if self.globalEscMonitor == nil {
-                self.globalEscMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { ev in
-                    guard ev.keyCode == 53 else { return }
-                    let now = Date().timeIntervalSince1970
-                    if now - self.lastEscTime < 0.48 {
-                        self.lastEscTime = 0
-                        GlideAnnotationOverlay.shared.clear()
-                        self.pushEvent(["type": "stop"])
-                    } else {
-                        self.lastEscTime = now
-                    }
+            guard self.escMonitors.isEmpty else { return }
+            let esc: (NSEvent) -> Void = { ev in
+                guard ev.keyCode == 53 else { return }
+                let now = ev.timestamp
+                if now - self.lastEsc < 1 {
+                    self.lastEsc = 0
+                    self.pushEvent(["type": "stop"])
+                } else {
+                    self.lastEsc = now
                 }
             }
+            if let m = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: esc) { self.escMonitors.append(m) }
+            if let m = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { esc($0); return $0 }) { self.escMonitors.append(m) }
         }
     }
 
     func hide() {
-        lock.lock()
-        isOpen = false
-        lock.unlock()
+        setOpen(false)
         DispatchQueue.main.async {
-            self.endActivity()
             self.panel?.orderOut(nil)
             GlideAnnotationOverlay.shared.clear()
-            if let m = self.globalEscMonitor {
-                NSEvent.removeMonitor(m)
-                self.globalEscMonitor = nil
-            }
+            self.escMonitors.forEach(NSEvent.removeMonitor)
+            self.escMonitors = []
         }
     }
 
-    func updateModels(modelsJson: String, selected: String) {
-        guard let data = modelsJson.data(using: .utf8),
-              let info = try? JSONSerialization.jsonObject(with: data) as? [String:Any] else { return }
+    private func updateModels(modelsJson: String, selected: String) {
+        guard let data = modelsJson.data(using: .utf8), let info = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         models = info["models"] as? [String] ?? []
-        labels = info["labels"] as? [String:String] ?? [:]
+        labels = info["labels"] as? [String: String] ?? [:]
         selectedModel = selected
         dictating = false
-        inputField?.isEditable = true
-        screenBtn?.toolTip = label("Screen")
-        menuButton?.toolTip = label("More")
+        field?.isEditable = true
+        more?.toolTip = label("More")
+        more?.setAccessibilityLabel(label("More"))
+        wave?.toolTip = label("Voice")
+        wave?.setAccessibilityLabel(label("Voice"))
     }
 
+    /// `status` holds the grey hint and, after a unit separator, the answer below it.
     func setState(status: String, transcript: String, flags: Int32, level: Float) {
         DispatchQueue.main.async {
-            let listening = (flags & 1) != 0
-            let busy = (flags & 2) != 0
-            let speaking = (flags & 4) != 0
-            let watching = (flags & 8) != 0
-
-            self.running = busy || speaking
-            if self.lastFlags != flags {
-                self.mic?.image = NSImage(systemSymbolName: listening ? "waveform" : "pause.circle", accessibilityDescription: self.label(listening ? "Pause" : "Resume"))
-            }
-
+            guard let field = self.field, let answer = self.answer else { return }
+            self.flags = flags
+            let parts = status.split(separator: "\u{1F}", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+            let hint = parts.first ?? ""
+            let said = parts.count > 1 ? parts[1] : ""
             if self.dictating && !transcript.isEmpty {
-                self.inputField?.stringValue = transcript
-            } else if self.inputField?.currentEditor() == nil {
+                field.stringValue = transcript
+            } else if field.currentEditor() == nil {
                 if !transcript.isEmpty && transcript != self.lastTranscript {
-                    self.inputField?.stringValue = transcript
-                } else if transcript.isEmpty && !self.lastTranscript.isEmpty && self.inputField?.stringValue == self.lastTranscript {
-                    self.inputField?.stringValue = ""
-                }
-                if !status.isEmpty && self.inputField?.placeholderString != status {
-                    self.inputField?.placeholderString = status
+                    field.stringValue = transcript
+                } else if transcript.isEmpty && !self.lastTranscript.isEmpty && field.stringValue == self.lastTranscript {
+                    field.stringValue = ""
                 }
             }
             self.lastTranscript = transcript
-            guard self.lastFlags != flags else { return }
-            self.lastFlags = flags
-            self.mic?.toolTip = self.label(listening ? "Pause" : "Resume")
-            self.mic?.contentTintColor = listening ? .labelColor : .secondaryLabelColor
-            self.screenBtn?.contentTintColor = watching ? .systemBlue : .labelColor
-            self.stopBtn?.toolTip = self.label(self.running ? "Stop" : "Close")
-            self.stopBtn?.image = NSImage(
-                systemSymbolName: (busy || speaking) ? "stop.fill" : "xmark",
-                accessibilityDescription: "Stop"
-            )
-            self.stopBtn?.contentTintColor = (busy || speaking) ? NSColor.systemRed : NSColor.secondaryLabelColor
+            if field.placeholderAttributedString?.string != hint {
+                field.placeholderAttributedString = NSAttributedString(string: hint, attributes: [.font: NSFont.systemFont(ofSize: 14, weight: .medium), .foregroundColor: NSColor.white.withAlphaComponent(0.62)])
+            }
+            self.wave?.show(level: level, on: flags & 1 != 0, busy: flags & 2 != 0 && !self.asking)
+            if answer.stringValue != said || self.go?.isHidden == self.asking {
+                answer.stringValue = said
+                self.layout()
+            }
+            self.setIcon()
         }
     }
 
-    @objc private func onToggleVoice() {
-        pushEvent(["type": "toggle_voice"])
-    }
+    func controlTextDidChange(_ obj: Notification) { setIcon() }
 
-    @objc private func onToggleScreen() {
-        pushEvent(["type": "toggle_screen"])
-    }
+    @objc private func allow() { pushEvent(["type": "confirm", "yes": true]) }
 
-    @objc private func onCloseOrStop() {
-        if running {
+    @objc private func pressMain() {
+        if asking || busy {
             pushEvent(["type": "stop"])
+        } else if shownIcon == "arrow.up" {
+            submit()
         } else {
-            hide()
-            pushEvent(["type": "close"])
+            closeAll()
         }
     }
 
-    @objc private func onSubmitText() {
-        guard let field = inputField, lastFlags & 2 == 0 else { return }
+    @objc private func submit() {
+        guard let field, !busy, !asking else { return }
         let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         if text.isEmpty { return }
         if dictating { copyText(); return }
         field.stringValue = ""
+        releaseKeys()
+        setIcon()
         pushEvent(["type": "submit", "text": text])
     }
 }
@@ -738,6 +727,34 @@ private func keyCodeForName(_ name: String) -> CGKeyCode? {
     case "space": return 49
     case "delete", "backspace": return 51
     case "escape", "esc": return 53
+    case "forwarddelete": return 117
+    case "home": return 115
+    case "end": return 119
+    case "pageup": return 116
+    case "pagedown": return 121
+    case "=", "plus", "equal": return 24
+    case "-", "minus": return 27
+    case "[": return 33
+    case "]": return 30
+    case "'": return 39
+    case ";": return 41
+    case "\\": return 42
+    case ",", "comma": return 43
+    case "/", "slash": return 44
+    case ".", "period": return 47
+    case "`": return 50
+    case "f1": return 122
+    case "f2": return 120
+    case "f3": return 99
+    case "f4": return 118
+    case "f5": return 96
+    case "f6": return 97
+    case "f7": return 98
+    case "f8": return 100
+    case "f9": return 101
+    case "f10": return 109
+    case "f11": return 103
+    case "f12": return 111
     case "left": return 123
     case "right": return 124
     case "down": return 125
@@ -786,6 +803,10 @@ private func execDesktopAction(_ dict: [String: Any]) -> Bool {
     guard let op = dict["op"] as? String else { return false }
     let src = CGEventSource(stateID: .hidSystemState)
     let label = dict["label"] as? String
+    if ["click", "double_click", "right_click", "middle_click", "drag", "scroll", "type", "key"].contains(op) {
+        guard AXIsProcessTrusted() else { return false }
+        GlideScreen.shared.makeReady()
+    }
 
     switch op {
     case "open_app":
@@ -812,8 +833,10 @@ private func execDesktopAction(_ dict: [String: Any]) -> Bool {
         var says = label
         if let named = dict["label_named"] as? String, let name = controlName(at: pt) { says = named.replacingOccurrences(of: "{what}", with: name) }
         GlideAnnotationOverlay.shared.point(x: sx, y: sy, label: says, click: true)
-        // Let the pointer arrive before the click happens.
-        if !Thread.isMainThread { usleep(240_000) }
+        // Pressing the control itself leaves the person's mouse alone.
+        if op == "click", let handle = (dict["handle"] as? NSNumber)?.uint64Value, GlideScreen.shared.press(handle) { return true }
+        if !Thread.isMainThread { usleep(60_000) }
+        CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)
         let isRight = op == "right_click"
         let middle = op == "middle_click"
         let downType: CGEventType = middle ? .otherMouseDown : isRight ? .rightMouseDown : .leftMouseDown
@@ -839,7 +862,7 @@ private func execDesktopAction(_ dict: [String: Any]) -> Bool {
         let p2 = screenPoint(tx, ty)
         let (a, z) = (screenShare(x, y), screenShare(tx, ty))
         GlideAnnotationOverlay.shared.point(x: a.0, y: a.1, label: label)
-        if !Thread.isMainThread { usleep(240_000) }
+        if !Thread.isMainThread { usleep(120_000) }
         CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: p1, mouseButton: .left)?.post(tap: .cghidEventTap)
         let steps = 10
         for i in 1...steps {
@@ -860,17 +883,26 @@ private func execDesktopAction(_ dict: [String: Any]) -> Bool {
 
     case "type":
         guard let text = dict["text"] as? String, !text.isEmpty else { return false }
-        for scalar in text.unicodeScalars {
-            let units = Array(String(scalar).utf16)
-            if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true) {
-                down.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-                down.post(tap: .cghidEventTap)
+        func press(_ code: CGKeyCode, _ units: [UniChar]) {
+            for down in [true, false] {
+                guard let ev = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: down) else { continue }
+                ev.flags = []
+                if !units.isEmpty { ev.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units) }
+                ev.post(tap: .cghidEventTap)
             }
-            if let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
-                up.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-                up.post(tap: .cghidEventTap)
-            }
+            usleep(1500)
         }
+        var chunk: [UniChar] = []
+        for ch in text {
+            let units = Array(String(ch).utf16)
+            let special: CGKeyCode? = ch.isNewline ? 36 : ch == "\t" ? 48 : nil
+            if !chunk.isEmpty && (special != nil || chunk.count + units.count > 16) {
+                press(0, chunk)
+                chunk = []
+            }
+            if let special { press(special, []) } else { chunk += units }
+        }
+        if !chunk.isEmpty { press(0, chunk) }
         return true
 
     case "key":
@@ -913,52 +945,182 @@ private func execDesktopAction(_ dict: [String: Any]) -> Bool {
     }
 }
 
-private func collectAXElements(_ root: AXUIElement, screenBounds: CGRect, depth: Int, out: inout [[String: Any]]) {
-    if depth > 4 || out.count >= 24 { return }
-    var roleRef: CFTypeRef?
-    AXUIElementCopyAttributeValue(root, kAXRoleAttribute as CFString, &roleRef)
-    let role = (roleRef as? String) ?? ""
+/// Reads the controls of the app in front, and presses them.
+private final class GlideScreen {
+    static let shared = GlideScreen()
+    private let lock = NSLock()
+    private var known: [UInt64: AXUIElement] = [:]
+    private var next: UInt64 = 1
+    private var woken = Set<pid_t>()
+    private static let controls: Set<String> = ["AXButton", "AXTextField", "AXTextArea", "AXLink", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton", "AXComboBox", "AXSlider", "AXMenuItem", "AXTab", "AXDisclosureTriangle", "AXSwitch", "AXRow", "AXCell", "AXIncrementor", "AXColorWell", "AXDockItem"]
+    private static let wanted = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXFocusedAttribute, kAXPlaceholderValueAttribute, kAXChildrenAttribute, kAXHelpAttribute]
 
-    if ["AXButton", "AXTextField", "AXTextArea", "AXLink", "AXCheckBox", "AXPopUpButton", "AXTabGroup"].contains(role) {
-        var titleRef: CFTypeRef?
-        AXUIElementCopyAttributeValue(root, kAXTitleAttribute as CFString, &titleRef)
-        var descRef: CFTypeRef?
-        AXUIElementCopyAttributeValue(root, kAXDescriptionAttribute as CFString, &descRef)
-        let label = ((titleRef as? String)?.isEmpty == false ? (titleRef as? String) : (descRef as? String)) ?? ""
+    /// The app to work in: the one in front, or the one behind Vouy.
+    func target() -> NSRunningApplication? {
+        let me = ProcessInfo.processInfo.processIdentifier
+        if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != me { return front }
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        for w in windows where w[kCGWindowLayer as String] as? Int == 0 {
+            if let pid = w[kCGWindowOwnerPID as String] as? pid_t, pid != me, let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular { return app }
+        }
+        return NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first
+    }
 
-        var posRef: CFTypeRef?
-        var sizeRef: CFTypeRef?
-        AXUIElementCopyAttributeValue(root, kAXPositionAttribute as CFString, &posRef)
-        AXUIElementCopyAttributeValue(root, kAXSizeAttribute as CFString, &sizeRef)
-        if !label.isEmpty, let pVal = posRef, let sVal = sizeRef,
-           CFGetTypeID(pVal) == AXValueGetTypeID(), CFGetTypeID(sVal) == AXValueGetTypeID() {
-            var pt = CGPoint.zero
-            var sz = CGSize.zero
-            AXValueGetValue(pVal as! AXValue, .cgPoint, &pt)
-            AXValueGetValue(sVal as! AXValue, .cgSize, &sz)
-            if sz.width > 4 && sz.height > 4 && screenBounds.width > 0 && screenBounds.height > 0 {
-                let cx = Double((pt.x + sz.width * 0.5 - screenBounds.origin.x) / screenBounds.width)
-                let cy = Double((pt.y + sz.height * 0.5 - screenBounds.origin.y) / screenBounds.height)
-                if cx >= 0 && cx <= 1 && cy >= 0 && cy <= 1 {
-                    out.append([
-                        "role": role.replacingOccurrences(of: "AX", with: ""),
-                        "label": String(label.prefix(48)),
-                        "x": (cx * 1000).rounded() / 1000,
-                        "y": (cy * 1000).rounded() / 1000,
-                    ])
-                }
+    /// Keys and clicks must land in that app, not in Vouy.
+    func makeReady() {
+        let work = { GlideHUDController.shared.releaseKeys() }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.sync(execute: work) }
+        let me = ProcessInfo.processInfo.processIdentifier
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == me, let app = target() else { return }
+        app.activate(options: [])
+        for _ in 0..<20 where NSWorkspace.shared.frontmostApplication?.processIdentifier == me { usleep(15_000) }
+    }
+
+    func press(_ handle: UInt64) -> Bool {
+        lock.lock()
+        let found = known[handle]
+        lock.unlock()
+        guard let el = found else { return false }
+        AXUIElementSetMessagingTimeout(el, 0.5)
+        var ref: CFTypeRef?
+        AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &ref)
+        let role = ref as? String ?? ""
+        // A text field needs a real click, which also places the caret.
+        if ["AXTextField", "AXTextArea", "AXComboBox", "AXRow", "AXCell"].contains(role) { return false }
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(el, &names) == .success, (names as? [String] ?? []).contains(kAXPressAction) else { return false }
+        let done = AXUIElementPerformAction(el, kAXPressAction as CFString)
+        // An opened menu holds the answer back until it closes.
+        return done == .success || done == .cannotComplete
+    }
+
+    private struct Node {
+        let el: AXUIElement
+        let owner: Int?
+        let depth: Int
+    }
+
+    func scene() -> [String: Any] {
+        let asked = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+        guard asked else { return ["ok": false, "error": "accessibility"] }
+        guard let app = target() else { return ["ok": true, "app": "", "title": "", "elements": []] }
+        let pid = app.processIdentifier
+        let root = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(root, 0.4)
+        if woken.insert(pid).inserted {
+            // Electron and Chrome only describe their pages when asked to.
+            AXUIElementSetAttributeValue(root, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            let id = app.bundleIdentifier ?? ""
+            if ["com.google.Chrome", "com.brave.Browser", "com.microsoft.edgemac", "company.thebrowser", "com.vivaldi", "com.operasoftware", "org.chromium"].contains(where: id.hasPrefix) {
+                AXUIElementSetAttributeValue(root, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
             }
         }
+        func read(_ el: AXUIElement, _ key: String) -> CFTypeRef? {
+            var ref: CFTypeRef?
+            return AXUIElementCopyAttributeValue(el, key as CFString, &ref) == .success ? ref : nil
+        }
+        var starts: [AXUIElement] = []
+        var title = ""
+        var view = CGDisplayBounds(CGMainDisplayID())
+        if let win = read(root, kAXFocusedWindowAttribute) ?? read(root, kAXMainWindowAttribute), CFGetTypeID(win) == AXUIElementGetTypeID() {
+            let w = win as! AXUIElement
+            title = read(w, kAXTitleAttribute) as? String ?? ""
+            starts.append(w)
+        }
+        for child in read(root, kAXChildrenAttribute) as? [AXUIElement] ?? [] where read(child, kAXRoleAttribute) as? String == "AXMenu" { starts.append(child) }
+        for screen in NSScreen.screens { view = view.union(CGDisplayBounds(screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID ?? CGMainDisplayID())) }
+
+        struct Item { var role: String; var name: String; var value: String; var focused: Bool; var box: CGRect; var el: AXUIElement }
+        var items: [Item] = []
+        var texts = 0
+        var queue = starts.map { Node(el: $0, owner: nil, depth: 0) }
+        var at = 0
+        let end = Date().addingTimeInterval(0.25)
+        func string(_ v: Any) -> String { ((v as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+        while at < queue.count, at < 2500, items.count < 220, Date() < end {
+            let node = queue[at]
+            at += 1
+            var out: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(node.el, Self.wanted as CFArray, AXCopyMultipleAttributeOptions(), &out) == .success, let v = out as? [Any], v.count == Self.wanted.count else { continue }
+            var role = string(v[0])
+            if string(v[1]) == "AXSecureTextField" { role = "AXSecureTextField" }
+            var origin = CGPoint.zero, size = CGSize.zero
+            let (pos, siz) = (v[5] as CFTypeRef, v[6] as CFTypeRef)
+            if CFGetTypeID(pos) == AXValueGetTypeID() { AXValueGetValue(pos as! AXValue, .cgPoint, &origin) }
+            if CFGetTypeID(siz) == AXValueGetTypeID() { AXValueGetValue(siz as! AXValue, .cgSize, &size) }
+            let box = CGRect(origin: origin, size: size)
+            let seen = box.width > 3 && box.height > 3 && view.contains(CGPoint(x: box.midX, y: box.midY))
+            if node.depth > 0 && box.width > 0 && !view.intersects(box) { continue }
+            var owner = node.owner
+            let isControl = Self.controls.contains(role) || role == "AXSecureTextField"
+            if isControl && seen {
+                var name = [string(v[2]), string(v[3]), string(v[8]), string(v[10])].first { !$0.isEmpty } ?? ""
+                var value = role == "AXSecureTextField" ? "" : string(v[4])
+                if value.isEmpty, ["AXCheckBox", "AXRadioButton", "AXSwitch"].contains(role), let n = v[4] as? NSNumber { value = n.boolValue ? "on" : "off" }
+                if name.isEmpty, role == "AXButton" || role == "AXLink" { name = value; value = "" }
+                items.append(Item(role: role, name: String(name.prefix(90)), value: String(value.prefix(90)), focused: (v[7] as? NSNumber)?.boolValue ?? false, box: box, el: node.el))
+                owner = items.count - 1
+                if role == "AXTextArea" || role == "AXTextField" || role == "AXSecureTextField" { continue }
+            } else if role == "AXStaticText" || role == "AXHeading" {
+                let text = [string(v[4]), string(v[2]), string(v[3])].first { !$0.isEmpty } ?? ""
+                if !text.isEmpty && seen {
+                    if let o = owner {
+                        if !items[o].name.contains(text) && items[o].name.count < 60 { items[o].name = String((items[o].name.isEmpty ? text : items[o].name + ", " + text).prefix(90)) }
+                    } else if texts < 45 {
+                        texts += 1
+                        items.append(Item(role: "AXStaticText", name: String(text.prefix(90)), value: "", focused: false, box: box, el: node.el))
+                    }
+                }
+                continue
+            }
+            var kids = v[9] as? [AXUIElement] ?? []
+            if role == "AXTable" || role == "AXOutline" || role == "AXList", let rows = (read(node.el, kAXVisibleRowsAttribute) ?? read(node.el, kAXVisibleChildrenAttribute)) as? [AXUIElement], !rows.isEmpty { kids = rows }
+            for kid in kids.prefix(120) { queue.append(Node(el: kid, owner: owner, depth: node.depth + 1)) }
+        }
+        // A cell that says the same as its row is one thing.
+        items = items.filter { !$0.name.isEmpty || $0.role.contains("Text") }
+        items.sort { a, b in abs(a.box.midY - b.box.midY) > 10 ? a.box.midY < b.box.midY : a.box.midX < b.box.midX }
+        lock.lock()
+        if known.count > 1500 { known = known.filter { $0.key + 700 > next } }
+        var said = Set<String>()
+        let list: [[String: Any]] = items.compactMap { item in
+            if item.role == "AXCell" || item.role == "AXRow", !said.insert(item.name).inserted { return nil }
+            let handle = next
+            next += 1
+            known[handle] = item.el
+            return ["role": item.role, "name": item.name, "value": item.value, "focused": item.focused, "cx": Int(item.box.midX), "cy": Int(item.box.midY), "handle": handle]
+        }
+        lock.unlock()
+        return ["ok": true, "app": app.localizedName ?? "", "title": title, "elements": list]
     }
 
-    var childrenRef: CFTypeRef?
-    if AXUIElementCopyAttributeValue(root, kAXChildrenAttribute as CFString, &childrenRef) == .success,
-       let children = childrenRef as? [AXUIElement] {
-        for child in children.prefix(18) {
-            if out.count >= 24 { break }
-            collectAXElements(child, screenBounds: screenBounds, depth: depth + 1, out: &out)
+    func hasApp(_ name: String) -> Bool {
+        let want = name.lowercased()
+        if NSWorkspace.shared.runningApplications.contains(where: { $0.activationPolicy == .regular && $0.localizedName?.lowercased() == want }) { return true }
+        let home = NSHomeDirectory()
+        for dir in ["/Applications", "/System/Applications", "/System/Applications/Utilities", "/Applications/Utilities", home + "/Applications", "/System/Library/CoreServices", "/System/Volumes/Preboot/Cryptexes/App/System/Applications"] {
+            if (try? FileManager.default.contentsOfDirectory(atPath: dir))?.contains(where: { $0.lowercased() == want + ".app" }) == true { return true }
         }
+        return false
     }
+}
+
+@_cdecl("vouy_glide_query")
+public func vouyGlideQuery(_ what: UnsafePointer<CChar>?, _ name: UnsafePointer<CChar>?, _ buf: UnsafeMutablePointer<CChar>?, _ cap: Int) -> Int {
+    guard let what, let buf, cap > 1 else { return 0 }
+    var answer: [String: Any] = [:]
+    switch String(cString: what) {
+    case "scene": answer = GlideScreen.shared.scene()
+    case "mouse":
+        let at = CGEvent(source: nil)?.location ?? .zero
+        answer = ["x": Double(at.x), "y": Double(at.y)]
+    case "has_app": answer = ["ok": GlideScreen.shared.hasApp(name.map { String(cString: $0) } ?? "")]
+    default: return 0
+    }
+    guard let data = try? JSONSerialization.data(withJSONObject: answer), data.count < cap else { return 0 }
+    data.withUnsafeBytes { _ = memcpy(buf, $0.baseAddress!, data.count) }
+    buf[data.count] = 0
+    return data.count
 }
 
 @_cdecl("vouy_glide_hud_show")
@@ -1010,46 +1172,10 @@ public func vouyGlideExecAction(_ jsonPtr: UnsafePointer<CChar>?) -> Int32 {
         GlideAnnotationOverlay.shared.setCapturing(dict["on"] as? Bool ?? false)
         return 1
     }
-    guard execDesktopAction(dict) else { return 0 }
-    if GlideHUDController.shared.openState() {
-        GlideAnnotationOverlay.shared.point(x: nil, y: nil, label: nil)
-    }
-    return 1
+    return execDesktopAction(dict) ? 1 : 0
 }
 
 @_cdecl("vouy_glide_clear_annotations")
 public func vouyGlideClearAnnotations() {
     GlideAnnotationOverlay.shared.clear()
-}
-
-@_cdecl("vouy_glide_screen_context")
-public func vouyGlideScreenContext(_ buf: UnsafeMutablePointer<CChar>?, _ cap: Int) -> Int {
-    let bounds = CGDisplayBounds(CGMainDisplayID())
-    let app = NSWorkspace.shared.frontmostApplication
-    let appName = app?.localizedName ?? "Desktop"
-    var elements: [[String: Any]] = []
-    if AXIsProcessTrusted(), let pid = app?.processIdentifier {
-        let axApp = AXUIElementCreateApplication(pid)
-        var winRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winRef) == .success, let win = winRef {
-            collectAXElements(win as! AXUIElement, screenBounds: bounds, depth: 0, out: &elements)
-        }
-    }
-    let payload: [String: Any] = [
-        "app": appName,
-        "ax_trusted": AXIsProcessTrusted(),
-        "screen_w": Int(bounds.width),
-        "screen_h": Int(bounds.height),
-        "elements": elements,
-    ]
-    guard let data = try? JSONSerialization.data(withJSONObject: payload),
-          let s = String(data: data, encoding: .utf8),
-          let buf = buf, cap > 1 else { return 0 }
-    let utf8 = Array(s.utf8)
-    let n = min(utf8.count, cap - 1)
-    if n > 0 {
-        _ = utf8.withUnsafeBytes { ptr in memcpy(buf, ptr.baseAddress!, n) }
-    }
-    buf[n] = 0
-    return n
 }

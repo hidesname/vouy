@@ -179,6 +179,9 @@ pub const Definition = struct {
     working_dir: ?[]const u8 = null,
     /// Installed mod name when this connection came from a mod; null for settings.json.
     mod_name: ?[]const u8 = null,
+    /// The identity of the connection this one is a routed copy of
+    /// (`src/gateway/copilot.zig`). Null for one read from settings.
+    bound_as: ?[32]u8 = null,
 
     /// Caller owns the returned URL. base_url is already a validated API prefix.
     pub fn chat_url(self: Definition, alloc: Allocator) Allocator.Error![]u8 {
@@ -224,6 +227,7 @@ pub const Definition = struct {
     /// same environment slot. Length framing prevents ambiguous concatenations.
     /// This does not snapshot model/compatibility policy or authorize a send.
     pub fn binding_identity(self: Definition) [32]u8 {
+        if (self.bound_as) |identity| return identity;
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update("vouy-configured-provider-v1");
         hash_part(&hash, self.id);

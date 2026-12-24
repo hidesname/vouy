@@ -531,7 +531,7 @@ impl VouyApp {
         let prefs_items = [
             (Section::General, "s-general", "s-general", "General"),
             (Section::Appearance, "s-appearance", "s-appearance", "Appearance"),
-            (Section::Memory, "s-memory", "mem-leaf", "Memory"),
+            (Section::Memory, "s-memory", "memory", "Memory"),
             (Section::Extras, "s-extras", "puzzle", "Extras"),
             (Section::Pet, "s-pet", "pet", "Pet"),
             (Section::Import, "s-import", "import-stack", "Import"),

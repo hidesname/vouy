@@ -50,6 +50,79 @@ public static class VouyWin32 {
     public const uint MOUSEEVENTF_HWHEEL = 0x1000;
     public const uint WM_CLOSE = 0x0010;
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MOUSEINPUT { public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo; }
+    [StructLayout(LayoutKind.Explicit)]
+    public struct INPUTUNION { [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(0)] public KEYBDINPUT ki; }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct INPUT { public uint type; public INPUTUNION u; }
+    [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+    private static INPUT Key(ushort vk, char ch, bool up) {
+        var i = new INPUT();
+        i.type = 1;
+        i.u.ki.wVk = vk;
+        i.u.ki.wScan = vk == 0 ? (ushort)ch : (ushort)0;
+        i.u.ki.dwFlags = (vk == 0 ? 4u : 0u) | (up ? 2u : 0u);
+        return i;
+    }
+
+    // Types any text. The clipboard is not touched.
+    public static bool TypeText(string text) {
+        foreach (string part in Parts(text.Replace("\r\n", "\n"), 40)) {
+            var keys = new List<INPUT>();
+            foreach (char c in part) {
+                ushort vk = c == '\n' ? (ushort)0x0D : c == '\t' ? (ushort)0x09 : (ushort)0;
+                keys.Add(Key(vk, c, false));
+                keys.Add(Key(vk, c, true));
+            }
+            var all = keys.ToArray();
+            if (SendInput((uint)all.Length, all, Marshal.SizeOf(typeof(INPUT))) != all.Length) return false;
+            Thread.Sleep(4);
+        }
+        return true;
+    }
+
+    private static IEnumerable<string> Parts(string text, int size) {
+        for (int i = 0; i < text.Length; i += size) yield return text.Substring(i, Math.Min(size, text.Length - i));
+    }
+
+    private static string AppOf(IntPtr h) {
+        uint pid;
+        GetWindowThreadProcessId(h, out pid);
+        try { return System.Diagnostics.Process.GetProcessById((int)pid).ProcessName; } catch { return ""; }
+    }
+
+    private static bool IsVouy(IntPtr h) { return AppOf(h).StartsWith("vouy", StringComparison.OrdinalIgnoreCase); }
+
+    // The window to work in: the one in front, or the one behind Vouy.
+    public static IntPtr Target() {
+        IntPtr fg = GetForegroundWindow();
+        if (fg != IntPtr.Zero && !IsVouy(fg)) return fg;
+        foreach (var w in ListWindows()) {
+            var h = new IntPtr((long)w["hwnd"]);
+            if (!IsVouy(h) && !IsIconic(h)) return h;
+        }
+        return fg;
+    }
+
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+
+    // Keys and clicks must land in that window, not in Vouy.
+    public static void MakeReady() {
+        IntPtr fg = GetForegroundWindow();
+        if (fg != IntPtr.Zero && !IsVouy(fg)) return;
+        IntPtr to = Target();
+        if (to == IntPtr.Zero || to == fg) return;
+        // Windows lets a program change the front window only right after input.
+        keybd_event(0x12, 0, 0, UIntPtr.Zero);
+        SetForegroundWindow(to);
+        keybd_event(0x12, 0, 2, UIntPtr.Zero);
+        for (int i = 0; i < 20 && GetForegroundWindow() != to; i++) Thread.Sleep(15);
+    }
+
     public static List<Dictionary<string, object>> ListWindows() {
         var list = new List<Dictionary<string, object>>();
         IntPtr fg = GetForegroundWindow();
@@ -207,19 +280,7 @@ public class VouyBlueOverlay : Form {
         g.SmoothingMode = SmoothingMode.AntiAlias;
         int w = this.Width, h = this.Height;
 
-        Color blueBright = Color.FromArgb(255, 59, 130, 246);
         Color blueSky = Color.FromArgb(255, 125, 211, 252);
-
-        for (int i = 0; i < 4; i++) {
-            double phase = DateTime.UtcNow.TimeOfDay.TotalSeconds * 2 - i * Math.PI / 2;
-            int span = (int)(4 + Math.Sin(phase) * 1.5 + _pulse * 2);
-            Rectangle band = i == 0 ? new Rectangle(0,0,w,span) :
-                i == 1 ? new Rectangle(w-span,0,span,h) :
-                i == 2 ? new Rectangle(0,h-span,w,span) : new Rectangle(0,0,span,h);
-            using (var fade = new LinearGradientBrush(band, blueBright,
-                    blueSky, 90f + i * 90f))
-                g.FillRectangle(fade, band);
-        }
 
         // Optional Sky-style callout box
         if (DateTime.UtcNow < _calloutUntil) {
@@ -249,41 +310,32 @@ public class VouyBlueOverlay : Form {
             }
         }
 
-        // A filled blue arrow with a white edge. The edge is drawn without smoothing,
+        // A soft rounded arrow with a white edge. The edge is drawn without smoothing,
         // because the see-through color of this window would show in it.
         Color blue = Color.FromArgb(255, 47, 110, 245);
         g.TranslateTransform(_cx, _cy);
-        using (var path = new GraphicsPath()) {
-            path.AddLine(1f, 1f, 7.2f, 20.5f);
-            path.AddBezier(7.2f, 20.5f, 7.9f, 22.2f, 8.8f, 22.2f, 9.6f, 20.6f);
-            path.AddLine(9.6f, 20.6f, 12.6f, 13.4f);
-            path.AddLine(12.6f, 13.4f, 19.9f, 10.2f);
-            path.AddBezier(19.9f, 10.2f, 21.4f, 9.3f, 21.4f, 8.5f, 19.8f, 7.8f);
-            path.CloseFigure();
-            using (var brush = new SolidBrush(blue))
-            using (var pen = new Pen(Color.White, 4f) { LineJoin = LineJoin.Round }) {
-                g.SmoothingMode = SmoothingMode.None;
-                g.DrawPath(pen, path);
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.FillPath(brush, path);
-            }
+        PointF[] arrow = { new PointF(5.5f, 5.5f), new PointF(22f, 11.5f), new PointF(14.5f, 14.5f), new PointF(11.5f, 22f) };
+        using (var white = new Pen(Color.White, 13f) { LineJoin = LineJoin.Round })
+        using (var inner = new Pen(blue, 7.5f) { LineJoin = LineJoin.Round })
+        using (var brush = new SolidBrush(blue)) {
+            g.SmoothingMode = SmoothingMode.None;
+            g.DrawPolygon(white, arrow);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.DrawPolygon(inner, arrow);
+            g.FillPolygon(brush, arrow);
         }
-        using (var font = new Font("Segoe UI", 12f, FontStyle.Bold, GraphicsUnit.Pixel))
-        using (var small = new Font("Segoe UI", 11f, FontStyle.Bold, GraphicsUnit.Pixel))
-        using (var center = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center }) {
-            float bh = 24f, bw = 26f + g.MeasureString(_status, font).Width + 8f;
-            float bx = _cx + 17f + bw > w - 8 ? -bw - 4f : 17f;
-            float by = _cy + 18f + bh > h - 8 ? -bh - 8f : 18f;
+        if (string.IsNullOrEmpty(_status)) return;
+        using (var font = new Font("Segoe UI", 12f, FontStyle.Bold, GraphicsUnit.Pixel)) {
+            float bh = 24f, bw = 22f + g.MeasureString(_status, font).Width;
+            float bx = _cx + 26f + bw > w - 8 ? -bw - 6f : 26f;
+            float by = _cy + 24f + bh > h - 8 ? -bh - 8f : 24f;
             using (var pill = Pill(bx, by, bw, bh))
             using (var bg = new SolidBrush(blue))
-            using (var pale = new SolidBrush(Color.FromArgb(255, 209, 232, 255)))
             using (var fg = new SolidBrush(Color.White)) {
                 g.SmoothingMode = SmoothingMode.None;
                 g.FillPath(bg, pill);
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.FillEllipse(pale, bx + 3f, by + 3f, 18f, 18f);
-                g.DrawString("V", small, bg, new RectangleF(bx + 3f, by + 3f, 19f, 19f), center);
-                g.DrawString(_status, font, fg, bx + 24f, by + 4f);
+                g.DrawString(_status, font, fg, bx + 11f, by + 4f);
             }
         }
     }
@@ -333,6 +385,8 @@ function Send-Combo($combo) {
         "backspace" = "{BACKSPACE}"; "delete" = "{DELETE}"; "space" = " ";
         "up" = "{UP}"; "down" = "{DOWN}"; "left" = "{LEFT}"; "right" = "{RIGHT}";
         "home" = "{HOME}"; "end" = "{END}"; "pageup" = "{PGUP}"; "pagedown" = "{PGDN}";
+        "plus" = "{+}"; "minus" = "-"; "comma" = ","; "period" = "."; "slash" = "/";
+        "(" = "{(}"; ")" = "{)}"; "[" = "{[}"; "]" = "{]}"; "{" = "{{}"; "}" = "{}}"; "~" = "{~}"; "%" = "{%}"; "^" = "{^}";
     }
     $parts = $c -split "\+"
     $prefix = ""
@@ -340,12 +394,13 @@ function Send-Combo($combo) {
     for ($i = 0; $i -lt $parts.Length - 1; $i++) {
         switch ($parts[$i].Trim()) {
             "ctrl" { $prefix += "^" }
+            "cmd" { $prefix += "^" }
             "control" { $prefix += "^" }
             "alt" { $prefix += "%" }
             "shift" { $prefix += "+" }
         }
     }
-    $k = if ($map.ContainsKey($key)) { $map[$key] } else { $key }
+    $k = if ($map.ContainsKey($key)) { $map[$key] } elseif ($key -match "^f([1-9]|1[0-2])$") { "{" + $key.ToUpper() + "}" } else { $key }
     [System.Windows.Forms.SendKeys]::SendWait("$prefix$k")
 }
 
@@ -376,11 +431,89 @@ function Read-UIElements($maxItems) {
     return $els
 }
 
+$script:handles = @{}
+$script:nextHandle = 1
+
+# The window in front with what can be used in it, read in one request.
+function Read-Scene {
+    $h = [VouyWin32]::Target()
+    if ($h -eq [IntPtr]::Zero) { return @{ ok = $true; app = ""; title = ""; elements = @() } }
+    $E = [System.Windows.Automation.AutomationElement]
+    $T = [System.Windows.Automation.ControlType]
+    $root = $E::FromHandle($h)
+    $cache = New-Object System.Windows.Automation.CacheRequest
+    foreach ($p in @($E::NameProperty, $E::ControlTypeProperty, $E::BoundingRectangleProperty, $E::HasKeyboardFocusProperty, $E::IsPasswordProperty, $E::IsOffscreenProperty, [System.Windows.Automation.ValuePattern]::ValueProperty)) { $cache.Add($p) }
+    $kinds = @($T::Button, $T::Edit, $T::Document, $T::Hyperlink, $T::CheckBox, $T::RadioButton, $T::ComboBox, $T::MenuItem, $T::TabItem, $T::ListItem, $T::TreeItem, $T::DataItem, $T::SplitButton, $T::Slider, $T::Text)
+    $any = @($kinds | ForEach-Object { New-Object System.Windows.Automation.PropertyCondition($E::ControlTypeProperty, $_) })
+    $cond = New-Object System.Windows.Automation.OrCondition([System.Windows.Automation.Condition[]]$any)
+    $active = $cache.Activate()
+    try { $all = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond) } finally { $active.Dispose() }
+    if ($script:handles.Count -gt 1500) { $script:handles = @{} }
+    $list = New-Object System.Collections.ArrayList
+    $texts = 0
+    for ($i = 0; $i -lt $all.Count -and $list.Count -lt 220; $i++) {
+        $el = $all.Item($i)
+        $c = $el.Cached
+        if ($c.IsOffscreen) { continue }
+        $r = $c.BoundingRectangle
+        if ($r.IsEmpty -or $r.Width -lt 4 -or $r.Height -lt 4) { continue }
+        $role = $c.ControlType.ProgrammaticName -replace "^ControlType\.", ""
+        if ($role -eq "Text") { $texts++; if ($texts -gt 45) { continue } }
+        if ($c.IsPassword) { $role = "Password" }
+        $name = ("" + $c.Name).Trim()
+        if (-not $name -and $role -notin @("Edit", "Document", "Password")) { continue }
+        $value = ""
+        if ($role -in @("Edit", "Document", "ComboBox")) { $value = "" + $el.GetCachedPropertyValue([System.Windows.Automation.ValuePattern]::ValueProperty) }
+        $id = $script:nextHandle; $script:nextHandle++
+        $script:handles[$id] = $el
+        [void]$list.Add(@{
+            role = $role
+            name = $name.Substring(0, [Math]::Min(90, $name.Length))
+            value = $value.Substring(0, [Math]::Min(90, $value.Length))
+            focused = [bool]$c.HasKeyboardFocus
+            cx = [int]($r.Left + $r.Width / 2)
+            cy = [int]($r.Top + $r.Height / 2)
+            handle = $id
+        })
+    }
+    $win = [VouyWin32]::ListWindows() | Where-Object { $_["hwnd"] -eq $h.ToInt64() } | Select-Object -First 1
+    return @{ ok = $true; app = "" + $win["app"]; title = "" + $win["title"]; elements = @($list) }
+}
+
+# Presses a control without the mouse. False when it has to be a real click.
+function Press-Handle($id) {
+    $el = $script:handles[[int]$id]
+    if ($null -eq $el) { return $false }
+    try {
+        $p = $null
+        if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) { $p.Invoke(); return $true }
+    } catch {}
+    return $false
+}
+
+$script:startApps = $null
+function Find-App($name) {
+    if ($null -eq $script:startApps) { $script:startApps = @(Get-StartApps) }
+    $hit = $script:startApps | Where-Object { $_.Name -eq $name } | Select-Object -First 1
+    if ($null -eq $hit) { $hit = $script:startApps | Where-Object { $_.Name -like ([System.Management.Automation.WildcardPattern]::Escape($name) + "*") } | Select-Object -First 1 }
+    return $hit
+}
+
 function Handle-Request($req) {
     $script:doing = "" + $req.label
     $action = ("" + $req.action).ToLower().Trim()
     $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
 
+    if ($action -eq "scene") { return Read-Scene }
+    if ($action -eq "mouse") {
+        $at = [System.Windows.Forms.Cursor]::Position
+        return @{ ok = $true; x = $at.X; y = $at.Y }
+    }
+    if ($action -eq "has_app") {
+        $name = ("" + $req.app).Trim()
+        return @{ ok = [bool]($name -and ($null -ne (Find-App $name))) }
+    }
+    if ($action -in @("click", "double_click", "right_click", "middle_click", "drag", "type", "key", "scroll")) { [VouyWin32]::MakeReady() }
     if ($action -eq "hide_overlay") {
         Send-Overlay "hide" -1 -1 "" "" 0 0
         return @{ ok = $true }
@@ -498,7 +631,12 @@ function Handle-Request($req) {
         $app = ("" + $req.app).Trim()
         if (-not $app) { return @{ ok = $false; error = "Missing app name" } }
         Send-Overlay "open_app" -1 -1 "Open $app" "" 0 0
-        Start-Process $app
+        $hit = Find-App $app
+        if ($null -ne $hit) {
+            Start-Process ("shell:AppsFolder\" + $hit.AppID)
+            return @{ ok = $true; opened = $hit.Name }
+        }
+        try { Start-Process -FilePath $app -ErrorAction Stop } catch { return @{ ok = $false; error = "There is no app called '$app'" } }
         return @{ ok = $true; opened = $app }
     }
     if ($action -eq "open_url") {
@@ -531,17 +669,17 @@ function Handle-Request($req) {
             "reload" { Send-Combo "ctrl+r"; return @{ ok = $true } }
             "address_bar" {
                 Send-Combo "ctrl+l"
-                if ($req.url) { Start-Sleep -Milliseconds 60; [System.Windows.Forms.Clipboard]::SetText("" + $req.url); Send-Combo "ctrl+v"; Start-Sleep -Milliseconds 30; Send-Combo "return" }
+                if ($req.url) { Start-Sleep -Milliseconds 60; [void][VouyWin32]::TypeText("" + $req.url); Start-Sleep -Milliseconds 30; Send-Combo "return" }
                 return @{ ok = $true; url = $req.url }
             }
             "navigate" {
                 Send-Combo "ctrl+l"
-                if ($req.url) { Start-Sleep -Milliseconds 60; [System.Windows.Forms.Clipboard]::SetText("" + $req.url); Send-Combo "ctrl+v"; Start-Sleep -Milliseconds 30; Send-Combo "return" }
+                if ($req.url) { Start-Sleep -Milliseconds 60; [void][VouyWin32]::TypeText("" + $req.url); Start-Sleep -Milliseconds 30; Send-Combo "return" }
                 return @{ ok = $true; url = $req.url }
             }
             "find" {
                 Send-Combo "ctrl+f"
-                if ($req.text) { Start-Sleep -Milliseconds 60; [System.Windows.Forms.Clipboard]::SetText("" + $req.text); Send-Combo "ctrl+v"; Send-Combo "return" }
+                if ($req.text) { Start-Sleep -Milliseconds 60; [void][VouyWin32]::TypeText("" + $req.text); Send-Combo "return" }
                 return @{ ok = $true }
             }
             "scroll_down" { [VouyWin32]::mouse_event([VouyWin32]::MOUSEEVENTF_WHEEL, 0, 0, -480, [UIntPtr]::Zero); return @{ ok = $true } }
@@ -552,6 +690,7 @@ function Handle-Request($req) {
     if ($action -in @("move", "click", "double_click", "right_click", "middle_click")) {
         $xy = Resolve-XY $req.x $req.y
         Send-Overlay $action $xy[0] $xy[1] $action "" 0 0
+        if ($action -eq "click" -and $req.handle -and (Press-Handle $req.handle)) { return @{ ok = $true; x = $xy[0]; y = $xy[1] } }
         [VouyWin32]::SmoothMove($xy[0], $xy[1], 8)
         switch ($action) {
             "click" {
@@ -590,11 +729,7 @@ function Handle-Request($req) {
     if ($action -eq "type") {
         $txt = "" + $req.text
         Send-Overlay "type" -1 -1 "Typing" "" 0 0
-        if ($txt.Length -gt 0) {
-            [System.Windows.Forms.Clipboard]::SetText($txt)
-            Start-Sleep -Milliseconds 25
-            Send-Combo "ctrl+v"
-        }
+        if ($txt.Length -gt 0 -and -not [VouyWin32]::TypeText($txt)) { return @{ ok = $false; error = "Windows did not let Vouy type here" } }
         return @{ ok = $true }
     }
     if ($action -eq "key") {

@@ -3,10 +3,8 @@
 Vouy Computer Use Screen Overlay (Linux Wayland/X11, Qt6 / PySide6).
 
 Renders:
-- Click-through transparent full-screen bright-blue & light-sky-blue edge fade aura
-  (zero dark navy, zero purple) with traveling light-blue shimmer waves.
-- A filled blue arrow with a soft white edge, a small round badge and a label that
-  says what Vouy is doing, with a smooth glide and click ripples.
+- A soft rounded arrow with a white edge and a label that says what Vouy is doing,
+  with a smooth glide and click ripples.
 - OpenAI Sky-style floating pill & glowing light-blue highlight/callout boxes to point
   out or explain things directly on screen for the user.
 """
@@ -347,20 +345,17 @@ class VouyOverlay(QtWidgets.QWidget):
         self.update()
 
     def _draw_rounded_blue_cursor(self, p: QtGui.QPainter, a: float):
-        """A filled blue arrow with a soft white edge. Its tip is at (0, 0)."""
-        path = QtGui.QPainterPath()
-        path.moveTo(1.0, 1.0)
-        path.lineTo(7.2, 20.5)
-        path.quadTo(8.3, 23.0, 9.6, 20.6)
-        path.lineTo(12.6, 13.4)
-        path.lineTo(19.9, 10.2)
-        path.quadTo(22.2, 8.9, 19.8, 7.8)
-        path.closeSubpath()
-        edge = QtGui.QPen(QtGui.QColor(*WHITE, int(255 * a)), 2.6)
-        edge.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
-        p.setPen(edge)
-        p.setBrush(QtGui.QColor(*BLUE_PRIMARY, int(255 * a)))
-        p.drawPath(path)
+        """A soft rounded arrow with a white edge. Its tip is at (0, 0)."""
+        arrow = QtGui.QPolygonF([QtCore.QPointF(*at) for at in ((5.5, 5.5), (22.0, 11.5), (14.5, 14.5), (11.5, 22.0))])
+        for color, width in ((WHITE, 13.0), (BLUE_PRIMARY, 7.5)):
+            tint = QtGui.QColor(*color)
+            pen = QtGui.QPen(tint, width)
+            pen.setJoinStyle(QtCore.Qt.PenJoinStyle.RoundJoin)
+            p.setOpacity(a)
+            p.setPen(pen)
+            p.setBrush(tint)
+            p.drawPolygon(arrow)
+        p.setOpacity(1.0)
 
     def paintEvent(self, _event):
         if self.alpha <= 0.004:
@@ -373,29 +368,6 @@ class VouyOverlay(QtWidgets.QWidget):
         h = float(self.height())
         t = time.monotonic() - self.t0
         a = self.alpha
-
-        # Phase-offset gradients make the shade travel around the edges without
-        # radial blobs spilling over the desktop.
-        for side in range(4):
-            wave = 0.5 + 0.5 * math.sin(t * 2.0 - side * math.pi / 2.0)
-            depth = 21.0 + wave * 12.0 + self.edge_pulse * 8.0
-            strength = (55.0 + wave * 36.0 + self.edge_pulse * 16.0) * a
-            if side == 0:
-                gradient = QtGui.QLinearGradient(0, 0, 0, depth)
-                band = QtCore.QRectF(0, 0, w, depth)
-            elif side == 1:
-                gradient = QtGui.QLinearGradient(w, 0, w - depth, 0)
-                band = QtCore.QRectF(w - depth, 0, depth, h)
-            elif side == 2:
-                gradient = QtGui.QLinearGradient(0, h, 0, h - depth)
-                band = QtCore.QRectF(0, h - depth, w, depth)
-            else:
-                gradient = QtGui.QLinearGradient(0, 0, depth, 0)
-                band = QtCore.QRectF(0, 0, depth, h)
-            gradient.setColorAt(0.0, QtGui.QColor(*BLUE_BRIGHT, int(strength)))
-            gradient.setColorAt(0.28, QtGui.QColor(*BLUE_SKY, int(strength * 0.32)))
-            gradient.setColorAt(1.0, QtGui.QColor(*BLUE_ICE, 0))
-            p.fillRect(band, gradient)
 
         # 2. Optional drag selection highlight box
         if self.drag_box:
@@ -455,7 +427,7 @@ class VouyOverlay(QtWidgets.QWidget):
                 p.setBrush(QtGui.QColor(*BLUE_ICE, int(ra * 0.22)))
                 p.drawEllipse(QtCore.QPointF(r.x, r.y), radius, radius)
 
-        # 6. The pointer, with a round badge and a label of what it is doing
+        # 6. The pointer, with a label of what it is doing
         if self.cursor_visible:
             cx = self.cursor_x
             cy = self.cursor_y
@@ -478,9 +450,9 @@ class VouyOverlay(QtWidgets.QWidget):
             font.setWeight(QtGui.QFont.Weight.DemiBold)
             fm = QtGui.QFontMetricsF(font)
             bh = 24.0
-            bw = 26.0 + fm.horizontalAdvance(label) + 10.0
-            bx = 17.0
-            by = 18.0
+            bw = fm.horizontalAdvance(label) + 24.0
+            bx = 26.0
+            by = 24.0
             if cx + bx + bw > w - 8:
                 bx = -(bw + 4.0)
             if cy + by + bh > h - 8:
@@ -488,18 +460,9 @@ class VouyOverlay(QtWidgets.QWidget):
             p.setPen(QtCore.Qt.PenStyle.NoPen)
             p.setBrush(QtGui.QColor(*BLUE_PRIMARY, int(255 * a)))
             p.drawRoundedRect(QtCore.QRectF(bx, by, bw, bh), bh / 2.0, bh / 2.0)
-            badge = QtCore.QRectF(bx + 3.0, by + 3.0, 18.0, 18.0)
-            p.setBrush(QtGui.QColor(*BLUE_PALE, int(255 * a)))
-            p.drawEllipse(badge)
-            bold = QtGui.QFont(font)
-            bold.setPixelSize(11)
-            bold.setWeight(QtGui.QFont.Weight.Bold)
-            p.setFont(bold)
-            p.setPen(QtGui.QColor(*BLUE_PRIMARY, int(255 * a)))
-            p.drawText(badge, QtCore.Qt.AlignmentFlag.AlignCenter, "V")
             p.setFont(font)
             p.setPen(QtGui.QColor(*WHITE, int(255 * a)))
-            p.drawText(QtCore.QRectF(bx + 26.0, by, bw - 30.0, bh), QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignLeft, label)
+            p.drawText(QtCore.QRectF(bx + 12.0, by, bw - 20.0, bh), QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignLeft, label)
             p.restore()
 
     def _draw_sky_pill(self, p: QtGui.QPainter, cx: float, cy: float, text: str, a: float, screen_w: float):

@@ -8,6 +8,14 @@ fn trusted(url: &str) -> bool {
     url.starts_with("https://") || url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")
 }
 
+/// How curl may fetch it. The checksum comes from the same place as the update, so
+/// a redirect must never take either one to plain HTTP, and a `.curlrc` that skips
+/// certificate checks must not count here.
+fn secure(url: &str) -> [&'static str; 5] {
+    let only = if url.starts_with("https://") { "=https" } else { "=http,https" };
+    ["-q", "--proto", only, "--proto-redir", only]
+}
+
 pub fn site() -> String {
     std::env::var("VOUY_SITE").ok().filter(|s| trusted(s)).unwrap_or_else(|| SITE.to_string()).trim_end_matches('/').to_string()
 }
@@ -79,6 +87,7 @@ pub fn check() -> Result<Option<Release>, String> {
     let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let url = format!("{}/latest.json?t={ts}", site());
     let out = crate::engine::silent_cmd("curl")
+        .args(secure(&url))
         .args(["-fsSL", "--max-time", "20", "-H", "Cache-Control: no-cache", &url])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -105,7 +114,7 @@ fn download(r: &Release) -> Result<PathBuf, String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let name = r.url.rsplit('/').next().filter(|n| !n.is_empty() && !n.contains("..")).unwrap_or("update");
     let file = dir.join(name);
-    let ok = crate::engine::silent_cmd("curl").args(["-fsSL", "--max-time", "900", "-o"]).arg(&file).arg(&r.url).stdin(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
+    let ok = crate::engine::silent_cmd("curl").args(secure(&r.url)).args(["-fsSL", "--max-time", "900", "-o"]).arg(&file).arg(&r.url).stdin(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
     if !ok {
         return Err("Could not download the update".into());
     }
@@ -316,6 +325,16 @@ try {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A site that answers with a redirect to plain HTTP must not be followed.
+    #[test]
+    fn an_update_never_leaves_https() {
+        assert_eq!(secure("https://vo.uy/x"), ["-q", "--proto", "=https", "--proto-redir", "=https"]);
+        assert!(!trusted("http://vo.uy/x"));
+        // curl itself refuses, before it connects.
+        let out = Command::new("curl").args(secure("https://vo.uy/x")).args(["-fsS", "--max-time", "5", "http://127.0.0.1:9/"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+    }
 
     #[test]
     fn compares_versions() {

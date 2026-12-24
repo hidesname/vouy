@@ -335,7 +335,7 @@ impl VouyApp {
                 RightTab::Browser => ("Browser", "tab-browser", (self.preview_errors > 0).then_some(self.preview_errors)),
                 RightTab::Simulator => ("iOS", "tab-ios", None),
                 RightTab::Folios => ("Folios", "tab-folios", (!self.folios.is_empty()).then_some(self.folios.len())),
-                RightTab::Memory => ("Memory", "mem-leaf", None),
+                RightTab::Memory => ("Memory", "memory", None),
                 RightTab::Tasks => ("Tasks", "tab-tasks", (task_count > 0).then_some(task_count)),
                 RightTab::Studio(id) => {
                     let (name, ic) = self.studio.tab(id);
@@ -634,12 +634,13 @@ impl VouyApp {
                         .h(px(26.))
                         .px(px(10.))
                         .flex()
-                        .items_baseline()
+                        .items_center()
                         .gap(px(6.))
                         .rounded(px(8.))
                         .cursor_pointer()
                         .hover(|s| s.bg(t.hover))
-                        .child(div().truncate().text_size(px(12.5)).text_color(t.soft).child(name))
+                        .child(crate::file_icons::mark(&name, 16., &t))
+                        .child(div().truncate().text_size(px(12.5)).text_color(t.soft).child(crate::studio::board_title(&full).unwrap_or(name)))
                         .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(t.faint).child(dir))
                         .on_click(cx.listener(move |this, _, _, cx| this.show_file(f_open.clone(), cx)))
                         .into_any_element(),
@@ -705,10 +706,12 @@ impl VouyApp {
                         .pr(px(8.))
                         .flex()
                         .items_center()
+                        .gap(px(6.))
                         .rounded(px(8.))
                         .cursor_pointer()
                         .hover(|s| s.bg(t.hover))
-                        .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.soft).child(name.clone()))
+                        .child(crate::file_icons::mark(name, 16., &t))
+                        .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(t.soft).child(crate::studio::board_title(&full).unwrap_or_else(|| name.clone())))
                         .on_click(cx.listener(move |this, _, _, cx| this.show_file(f_open.clone(), cx)))
                         .into_any_element(),
                 );
@@ -1841,8 +1844,6 @@ impl VouyApp {
                         .gap(px(8.))
                         .child(div().h(px(18.)).flex().items_center().child(if live {
                             spinner(SharedString::from(format!("tkp-{i}")), 12., t.muted).into_any_element()
-                        } else if fin {
-                            icon("circle", 12., t.faint).into_any_element()
                         } else {
                             icon("circle", 12., t.faint).into_any_element()
                         }))

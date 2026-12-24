@@ -121,13 +121,14 @@ impl VouyApp {
     }
 
     fn mention_rows(&mut self, q: &str) -> Vec<Row> {
+        let root = std::path::PathBuf::from(self.active_cwd());
         let file = |path: &str| {
             let trimmed = path.trim_end_matches('/');
             let (dir, name) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
             Row {
                 icon: if path.ends_with('/') { "folder" } else { "file" },
                 group: Group::Open,
-                name: name.to_string(),
+                name: crate::studio::board_title(&root.join(path).to_string_lossy()).unwrap_or_else(|| name.to_string()),
                 hint: String::new(),
                 text: dir.to_string(),
                 pick: Pick::File { path: path.to_string() },

@@ -2,8 +2,9 @@
 //! many commands. They all sit behind one `app_tools` entry whose description
 //! is a short menu, so each one costs a line and not a whole schema.
 //!
-//! Tools are approved by name, so only harmless ones belong here. Anything that
-//! sends a message, spends money or controls the computer keeps its own entry.
+//! These run without asking, so only harmless ones belong here. Anything that runs
+//! a command, sends a message, spends money or controls the computer keeps its own
+//! entry, with its approval in `engine::approval`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -45,6 +46,7 @@ const MENU: &[(&str, &str, &str)] = &[
     ("motion_preset", "name", "GPU-safe motion snippets; no name lists them"),
     ("generate_icon_svg", "name*, size", "outline SVG icons"),
     ("folio", "action*=create|update|list|delete, id, title, kind=markdown|mdx|code|html|chart|table|spreadsheet|presentation|diagram|diff|3d|media|terminal, content", "a rich document beside the chat"),
+    ("whiteboard", "action*=read|edit|new, path, title, add[], change[], remove[], image", "the user's whiteboard; the open one without path. add {id, kind=box|ellipse|text|note, x, y, w, h, text, color, fill}, arrow {from, to: [x,y] or an item id} or pen {points}; change {id, ...}; remove ids. Use it, not file tools: open boards update live"),
     ("attention", "action*=summary|list_tasks|add_task|update_task|toggle_task|delete_task|list_pages|create_page|update_page|delete_page|list_dbs|create_db|add_row|update_row|delete_row, id, db_id, page_id, parent_id, title, name, status, priority=low|medium|high|urgent, due_date, tags, notes, icon, content_md, pinned, view_mode=table|board, columns[], cells[]", "the user's My Attention tasks, pages and databases"),
 ];
 
@@ -294,7 +296,28 @@ fn together<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R>
 
 /// What to tell the model when a project has files that are only in iCloud: any
 /// command that opens one stops without a word until it has downloaded.
+/// Never waits for the scan: opening a task would stand still for it. A task
+/// gets what the last scan of its folder found, and starts the next one.
 pub fn icloud_note(cwd: &str) -> String {
+    use std::sync::Mutex;
+    static SCANNING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    if !cfg!(target_os = "macos") || cwd.is_empty() { return String::new() }
+    let pref = format!("icloud-note:{cwd}");
+    let known = crate::db::pref(&pref).and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+    let mut scanning = SCANNING.lock().unwrap_or_else(|e| e.into_inner());
+    if !scanning.iter().any(|c| c == cwd) {
+        scanning.push(cwd.to_string());
+        let (cwd, before) = (cwd.to_string(), known.clone());
+        std::thread::spawn(move || {
+            let note = scan_icloud(&cwd);
+            if note != before { let _ = crate::db::set_pref(&pref, json!(note)); }
+            SCANNING.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| *c != cwd);
+        });
+    }
+    known
+}
+
+fn scan_icloud(cwd: &str) -> String {
     // iCloud only ever empties files in these folders.
     let home = dirs::home_dir().unwrap_or_default();
     let synced = ["Desktop", "Documents", "Library/Mobile Documents"].iter().any(|d| Path::new(cwd).starts_with(home.join(d)));
@@ -464,7 +487,7 @@ fn todo_scan(root: &Path) -> Result<String, String> {
     Ok(if n == 0 { "No notes found.".into() } else { format!("{n} notes{}\n{}", if n > hits.len() { ", first 60" } else { "" }, hits.join("\n")) })
 }
 
-fn secret_kind(l: &str) -> Option<(&'static str, usize)> {
+pub(crate) fn secret_kind(l: &str) -> Option<(&'static str, usize)> {
     const STARTS: &[(&str, usize, &str)] = &[
         ("sk-ant-", 30, "Anthropic key"), ("sk-proj-", 30, "OpenAI key"), ("sk-or-v1-", 40, "OpenRouter key"), ("sk_live_", 20, "Stripe live key"), ("rk_live_", 20, "Stripe live key"),
         ("ghp_", 36, "GitHub token"), ("gho_", 36, "GitHub token"), ("github_pat_", 40, "GitHub token"), ("glpat-", 20, "GitLab token"), ("xoxb-", 30, "Slack token"), ("xoxp-", 30, "Slack token"),
@@ -1000,7 +1023,7 @@ mod tests {
 
     #[test]
     fn every_menu_line_has_a_tool_behind_it() {
-        let elsewhere = ["preview_audit", "font_pair_search", "motion_preset", "generate_icon_svg", "folio", "attention", "notify"];
+        let elsewhere = ["preview_audit", "font_pair_search", "motion_preset", "generate_icon_svg", "folio", "whiteboard", "attention", "notify"];
         for (name, ..) in MENU.iter().filter(|m| !elsewhere.contains(&m.0)) {
             let r = run(name, &json!({"path": "/vouy-not-there"}), "/vouy-not-there");
             assert!(!r.as_ref().is_err_and(|e| e.contains("There is no tool")), "{name} is not wired");

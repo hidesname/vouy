@@ -199,7 +199,7 @@ impl Nav {
             Nav::Crew => ("crew", "Crew"),
             Nav::Glide => ("glide", "Glide"),
             Nav::Extensions => ("puzzle", "Extensions"),
-            Nav::Memory => ("mem-leaf", "Memory"),
+            Nav::Memory => ("memory", "Memory"),
             Nav::Archive => ("archive", "Archive"),
         }
     }
@@ -239,6 +239,8 @@ pub enum Dialog {
     Profile,
     DeleteChats(Vec<String>),
     UndoFiles(Vec<crate::review::FileChange>),
+    /// The files of a commit, and the ones among them that may hold a key.
+    CommitSecrets(Vec<crate::review::FileChange>, Vec<String>),
 }
 
 /// What the sidebar, the archive and the review page keep between frames.
@@ -948,6 +950,7 @@ impl VouyApp {
         match self.side.dialog.take() {
             Some(Dialog::DeleteChats(ids)) => self.delete_chats(ids, cx),
             Some(Dialog::UndoFiles(files)) => self.review_undo(files, cx),
+            Some(Dialog::CommitSecrets(files, _)) => self.review_commit_files(files, true, cx),
             Some(Dialog::Profile) => self.save_profile(cx),
             None => {}
         }
@@ -958,7 +961,7 @@ impl VouyApp {
     /// The box in the middle of the window, over everything else.
     pub fn render_side_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = *Theme::get(cx);
-        let ask = |title: String, text: String, yes: String, cx: &mut Context<Self>| {
+        let ask = |title: String, text: String, more: Option<AnyElement>, yes: String, cx: &mut Context<Self>| {
             div()
                 .w(px(380.))
                 .p(px(22.))
@@ -974,6 +977,7 @@ impl VouyApp {
                         .justify_end()
                         .gap(px(8.))
                         .child(button("ask-no", tr("Cancel"), false, cx).on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))))
+                        .children(more)
                         .child(div().id("ask-yes").h(px(30.)).px(px(14.)).flex().items_center().rounded_full().cursor_pointer().bg(t.danger.opacity(0.18)).hover(|s| s.bg(t.danger.opacity(0.28))).text_size(px(13.)).font_weight(gpui::FontWeight::MEDIUM).text_color(t.danger).child(yes).on_click(cx.listener(|this, _, _, cx| this.confirm_dialog(cx)))),
                 )
         };
@@ -987,6 +991,7 @@ impl VouyApp {
                         Some(name) => crate::tf!("\"{name}\" is removed from this computer with its subagents. This cannot be undone.", name = name),
                         None => tr("They are removed from this computer with their subagents. This cannot be undone."),
                     },
+                    None,
                     if one { tr("Delete") } else { crate::tf!("Delete {n} chats", n = ids.len()) },
                     cx,
                 )
@@ -997,9 +1002,29 @@ impl VouyApp {
                     [f] => crate::tf!("{file} goes back to the last commit. Vouy keeps a copy of it as it is now.", file = f.path),
                     _ => tr("They go back to the last commit. Vouy keeps a copy of them as they are now."),
                 },
+                None,
                 tr("Undo changes"),
                 cx,
             ),
+            Dialog::CommitSecrets(files, secret) => {
+                let rest: Vec<_> = files.iter().filter(|f| !secret.contains(&f.path)).cloned().collect();
+                let names = secret.iter().take(6).cloned().chain((secret.len() > 6).then(|| "...".to_string())).collect::<Vec<_>>().join("\n");
+                let more = (!rest.is_empty()).then(|| {
+                    button("ask-rest", tr("Leave them out"), false, cx)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.close_dialog(cx);
+                            this.review_commit_files(rest.clone(), true, cx);
+                        }))
+                        .into_any_element()
+                });
+                ask(
+                    tr("Commit files that may hold keys?"),
+                    crate::tf!("Everyone who can read the project could read them too:\n{files}", files = names),
+                    more,
+                    tr("Commit anyway"),
+                    cx,
+                )
+            }
         };
         let mut veil = t.canvas;
         veil.a = 0.6;
@@ -1019,7 +1044,8 @@ impl VouyApp {
                         cx.stop_propagation();
                         this.close_dialog(cx);
                     }
-                    "enter" if !matches!(this.side.dialog, Some(Dialog::Profile)) => {
+                    // Enter sent the commit, so it must not also say yes to this.
+                    "enter" if !matches!(this.side.dialog, Some(Dialog::Profile | Dialog::CommitSecrets(..))) => {
                         cx.stop_propagation();
                         this.confirm_dialog(cx);
                     }

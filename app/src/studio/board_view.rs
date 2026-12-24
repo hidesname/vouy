@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use gpui::{
     AnyElement, Bounds, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, PinchEvent, Pixels, Point, ScrollEvent, SharedString,
@@ -26,11 +27,13 @@ enum Tool {
     Pen,
     Arrow,
     Area(Kind),
+    Erase,
 }
 
-const TOOLS: [(Tool, &str, &str, &str); 7] = [
+const TOOLS: [(Tool, &str, &str, &str); 8] = [
     (Tool::Select, "st-select", "Select", "v"),
     (Tool::Pen, "st-pen", "Pen", "p"),
+    (Tool::Erase, "st-eraser", "Eraser", "e"),
     (Tool::Area(Kind::Box), "st-box", "Box", "r"),
     (Tool::Area(Kind::Ellipse), "st-ellipse", "Ellipse", "o"),
     (Tool::Arrow, "st-arrow", "Arrow", "a"),
@@ -49,6 +52,9 @@ enum Act {
     Corner(P),
     /// One end of an arrow.
     End(bool),
+    /// Rubbing items out: the last point, and whether the pointer has moved
+    /// far enough to be more than a click.
+    Erase(P, bool),
 }
 
 pub struct BoardView {
@@ -69,6 +75,12 @@ pub struct BoardView {
     menu: Option<&'static str>,
     said: Option<String>,
     space: bool,
+    /// The board as the file last had it, to join with someone else's edits.
+    base: Board,
+    /// What the save under way is writing.
+    sent: Arc<Mutex<Option<Board>>>,
+    naming: bool,
+    name: Entity<TextInput>,
 }
 
 impl EventEmitter<Ask> for BoardView {}
@@ -97,8 +109,110 @@ impl Page for BoardView {
         })
     }
     fn adopt(&mut self, b: Board, cx: &mut Context<Self>) {
-        self.board = b;
+        let seen = self.board.copy();
+        if self.placed {
+            self.board.take(&seen, b, None);
+        } else {
+            self.board = b;
+        }
+        self.base = self.board.copy();
         self.act = None;
+        self.settle(cx);
+    }
+    fn merges(&self) -> bool {
+        true
+    }
+    fn merge(&mut self, b: Board, cx: &mut Context<Self>) -> bool {
+        let theirs = b.copy();
+        let (left, moved) = self.board.take(&self.base, b, self.editing.as_deref());
+        for (old, new) in moved {
+            if self.editing.as_ref() == Some(&old) {
+                self.editing = Some(new.clone());
+            }
+            if self.picked.remove(&old) {
+                self.picked.insert(new);
+            }
+        }
+        self.base = theirs;
+        self.settle(cx);
+        left
+    }
+    fn busy(&self) -> bool {
+        !matches!(self.act, None | Some(Act::Pan(_) | Act::Marquee(..)))
+    }
+    fn saved(&mut self) {
+        if let Some(b) = self.sent.lock().ok().and_then(|mut s| s.take()) {
+            self.base = b;
+        }
+    }
+    fn heading(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let t = *Theme::get(cx);
+        if self.naming {
+            return Some(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(24.))
+                    .px(px(7.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(8.))
+                    .bg(t.field)
+                    .text_size(px(12.5))
+                    .capture_action(cx.listener(|this, _: &Submit, window, cx| {
+                        cx.stop_propagation();
+                        this.rename(cx);
+                        window.focus(&this.focus, cx);
+                    }))
+                    .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                        if e.keystroke.key == "escape" {
+                            this.naming = false;
+                            window.focus(&this.focus, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
+                    .child(self.name.clone())
+                    .into_any_element(),
+            );
+        }
+        let can = self.shell.editable();
+        Some(
+            div()
+                .id("bd-title")
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.5))
+                .text_color(t.text)
+                .child(self.title())
+                .when(can, |d| {
+                    d.cursor_text().tooltip(tip(tr("Rename"))).on_click(cx.listener(|this, _, window, cx| {
+                        this.commit(cx);
+                        let now = this.title();
+                        this.name.update(cx, |f, cx| f.set_text(now, cx));
+                        this.naming = true;
+                        window.focus(&this.name.focus_handle(cx), cx);
+                        cx.notify();
+                    }))
+                })
+                .into_any_element(),
+        )
+    }
+    fn writer(&self) -> Option<Writer> {
+        let (board, sent) = (self.board.copy(), self.sent.clone());
+        Some(Box::new(move || {
+            let text = board.text().into_bytes();
+            if let Ok(mut s) = sent.lock() {
+                *s = Some(board);
+            }
+            text
+        }))
+    }
+}
+
+impl BoardView {
+    /// After the items were replaced from outside.
+    fn settle(&mut self, cx: &mut Context<Self>) {
         // Words being typed outlive a reload, as long as their item does.
         self.editing = self.editing.take().filter(|id| self.board.items.iter().any(|i| i.id == *id));
         self.forget();
@@ -106,14 +220,9 @@ impl Page for BoardView {
             self.fit();
         }
         cx.emit(Ask::Touched(self.shell.path.clone()));
+        cx.emit(Ask::Named(self.shell.path.clone(), self.title()));
     }
-    fn writer(&self) -> Option<Writer> {
-        let (items, rest) = self.board.parts();
-        Some(Box::new(move || Board::write(&items, &rest).into_bytes()))
-    }
-}
 
-impl BoardView {
     pub fn new(path: PathBuf, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
             shell: Shell::new(path),
@@ -132,6 +241,10 @@ impl BoardView {
             menu: None,
             said: None,
             space: false,
+            base: Board::default(),
+            sent: Arc::default(),
+            naming: false,
+            name: cx.new(|cx| TextInput::new("Name", cx).translated()),
         };
         file::open(&mut this, cx);
         this
@@ -139,10 +252,55 @@ impl BoardView {
 
     pub fn finish(&mut self, cx: &mut Context<Self>) {
         self.commit(cx);
+        self.rename(cx);
     }
 
     pub fn typing(&self, window: &Window, cx: &gpui::App) -> bool {
-        self.focus.is_focused(window) || self.input.focus_handle(cx).is_focused(window)
+        self.focus.is_focused(window) || [&self.input, &self.name].iter().any(|f| f.focus_handle(cx).is_focused(window))
+    }
+
+    pub fn title(&self) -> String {
+        if self.board.title.is_empty() { super::board_tool::stem_title(&self.shell.path) } else { self.board.title.clone() }
+    }
+
+    /// Only the name in the file changes. The file stays where it is, so
+    /// nothing that points at it breaks and nothing can be replaced.
+    fn rename(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.naming) {
+            return;
+        }
+        cx.notify();
+        let name = board::clean_title(self.name.read(cx).text());
+        if !name.is_empty() && name != self.title() && self.shell.editable() {
+            self.board.title = name;
+            self.changed(cx);
+            cx.emit(Ask::Named(self.shell.path.clone(), self.title()));
+        }
+    }
+
+    /// The board as it is on screen, for the agent. `None` until it is read.
+    pub fn look(&self) -> Option<Board> {
+        (self.shell.state == file::State::Ready).then(|| self.board.copy())
+    }
+
+    /// Runs the agent's edit on the open board, as one undo step. `None` while
+    /// the person is in the middle of drawing.
+    pub fn agent_edit(&mut self, input: &serde_json::Value, cx: &mut Context<Self>) -> Option<Result<String, String>> {
+        if self.busy() || self.shell.state == file::State::Loading {
+            return None;
+        }
+        if !self.shell.editable() {
+            return Some(Err("This whiteboard can't be edited right now.".into()));
+        }
+        let done = super::board_tool::edit(&mut self.board, input, self.editing.as_deref());
+        if done.is_ok() {
+            self.forget();
+            self.changed(cx);
+            file::save(self, false, cx);
+            cx.emit(Ask::Touched(self.shell.path.clone()));
+            cx.emit(Ask::Named(self.shell.path.clone(), self.title()));
+        }
+        Some(done)
     }
 
     /// Drops picks whose items are gone.
@@ -268,6 +426,17 @@ impl BoardView {
         self.changed(cx);
     }
 
+    /// Rubs out what lies between two points.
+    fn rub(&mut self, from: P, to: P) {
+        let slack = self.slack();
+        let reach = Rect::of(from, to).grow(slack + 1.);
+        let d = to - from;
+        let steps = (d.x.hypot(d.y) / slack).ceil().clamp(1., 400.);
+        let path: Vec<P> = (0..=steps as usize).map(|n| from + p(d.x * n as f32 / steps, d.y * n as f32 / steps)).collect();
+        self.board.items.retain(|i| !(i.bounds().is_some_and(|b| b.meets(&reach)) && path.iter().any(|q| i.hit(*q, slack))));
+        self.forget();
+    }
+
     fn undo(&mut self, forward: bool, cx: &mut Context<Self>) {
         if self.shell.editable() && self.board.step(forward) {
             self.forget();
@@ -285,6 +454,15 @@ impl BoardView {
         }
         let (q, slack) = (self.at(e.position), self.slack());
         cx.notify();
+        if self.tool == Tool::Erase && self.shell.editable() {
+            self.board.mark();
+            if let Some(id) = self.board.pick(q, slack).map(|i| i.id.clone()) {
+                self.board.items.retain(|i| i.id != id);
+                self.forget();
+            }
+            self.act = Some(Act::Erase(q, false));
+            return;
+        }
         if self.tool != Tool::Select && self.shell.editable() {
             if self.board.items.len() >= board::MAX_ITEMS {
                 self.said = Some(crate::tf!("A board can hold {n} items", n = board::MAX_ITEMS));
@@ -295,7 +473,7 @@ impl BoardView {
                 Tool::Pen => Shape::Pen(vec![q]),
                 Tool::Arrow => Shape::Arrow(q, q),
                 Tool::Area(k) => Shape::Area(k, Rect::of(q, q)),
-                Tool::Select => return,
+                Tool::Select | Tool::Erase => return,
             };
             let mut new = Item::new(self.board.fresh_id(), shape, &self.color);
             if self.tool == Tool::Area(Kind::Note) && self.color == "ink" {
@@ -394,6 +572,15 @@ impl BoardView {
                     }
                 }
             }
+            Some(Act::Erase(last, moving)) => {
+                // A shaky click must not reach the item underneath.
+                if !*moving && board::near(q, *last, *last) < 4. * near {
+                    return;
+                }
+                let from = std::mem::replace(last, q);
+                *moving = true;
+                self.rub(from, q);
+            }
             Some(Act::Corner(still)) => {
                 let r = Rect::of(*still, if shift { square(*still, q) } else { q });
                 self.picked_items().for_each(|i| {
@@ -420,7 +607,7 @@ impl BoardView {
         cx.notify();
         match act {
             Act::Pan(_) | Act::Marquee(..) => {}
-            Act::Move(_) | Act::Corner(..) | Act::End(_) => {
+            Act::Move(_) | Act::Corner(..) | Act::End(_) | Act::Erase(..) => {
                 if self.board.unmark() {
                     self.changed(cx);
                 }
@@ -559,8 +746,8 @@ impl BoardView {
 
     fn export(&mut self, cx: &mut Context<Self>) {
         self.commit(cx);
-        let svg = self.board.svg();
-        let stem = self.shell.name().trim_end_matches(".json").trim_end_matches(".vouyboard").to_string();
+        let svg = self.board.svg(None);
+        let stem = self.title().replace(['/', '\\', ':'], "-");
         let dir = self.shell.path.parent().map(PathBuf::from).unwrap_or_default();
         let ask = cx.prompt_for_new_path(&dir, Some(&format!("{stem}.svg")));
         cx.spawn(async move |this, cx| {
@@ -687,7 +874,17 @@ impl BoardView {
             add("b-svg", tr("Export as SVG"), false, cx, |t, cx| t.export(cx));
             v
         });
-        vec![
+        let bin = (some && self.shell.editable()).then(|| {
+            tool("bd-del", "trash", false, cx)
+                .tooltip(tip(tr("Delete")))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.commit(cx);
+                    this.erase(cx);
+                    window.focus(&this.focus, cx);
+                }))
+                .into_any_element()
+        });
+        bin.into_iter().chain([
             tool("bd-undo", "st-undo", false, cx).tooltip(tip(tr("Undo"))).on_click(cx.listener(|this, _, _, cx| this.undo(false, cx))).into_any_element(),
             div()
                 .relative()
@@ -698,7 +895,8 @@ impl BoardView {
                 })))
                 .children(items.map(|i| popup("bd-menu", i, |this: &mut Self| this.menu = None, cx)))
                 .into_any_element(),
-        ]
+        ])
+        .collect()
     }
 
     fn draw(&self, area: Bounds<Pixels>, t: &Theme, window: &mut Window, cx: &mut gpui::App) {
@@ -851,6 +1049,13 @@ impl gpui::Render for BoardView {
             cx.defer_in(window, |this, window, cx| {
                 if !this.input.focus_handle(cx).is_focused(window) {
                     this.commit(cx);
+                }
+            });
+        }
+        if self.naming && !self.name.focus_handle(cx).is_focused(window) {
+            cx.defer_in(window, |this, window, cx| {
+                if !this.name.focus_handle(cx).is_focused(window) {
+                    this.rename(cx);
                 }
             });
         }

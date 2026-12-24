@@ -20,7 +20,7 @@ const catalog_fetch_failure = @import("catalog_fetch_failure.zig");
 const raw_answer_testing = @import("raw_answer_testing.zig");
 const testing_listener = @import("../core/shared/testing_listener.zig");
 const command_auth = if (build_options.libvouy) struct {} else @import("../core/auth/command_auth.zig");
-const ExtraHeader = if (build_options.libvouy) struct { name: []const u8, value: []u8 } else @import("../core/auth/command_helper.zig").Header;
+pub const ExtraHeader = if (build_options.libvouy) struct { name: []const u8, value: []u8 } else @import("../core/auth/command_helper.zig").Header;
 const Allocator = std.mem.Allocator;
 
 /// vouy's own bounds, for a connection whose settings name none.
@@ -183,6 +183,12 @@ fn firstResponseMs(definition: *const definitions.Definition) u32 {
 /// (`tests/tla/configured_provider/ConfiguredDeadlines.tla`); request recovery
 /// decides whether to send again.
 pub fn send(alloc: Allocator, definition: *const definitions.Definition, request: streams.ModelRequest, payload: []const u8, consume: ConsumeFn) !streams.Result {
+    return sendWith(alloc, definition, request, payload, consume, &.{});
+}
+
+/// `send` with `added` headers for this request alone, borrowed for the call.
+/// Their values are masked in a failure detail like the connection's own.
+pub fn sendWith(alloc: Allocator, definition: *const definitions.Definition, request: streams.ModelRequest, payload: []const u8, consume: ConsumeFn, added: []const ExtraHeader) !streams.Result {
     if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
     if (definition.auth == .command) {
         if (comptime build_options.libvouy) return error.ConfiguredCommandAuthUnavailable;
@@ -195,7 +201,9 @@ pub fn send(alloc: Allocator, definition: *const definitions.Definition, request
             error.TooManyConnections => error.ConfiguredCommandAuthLimit,
         };
         defer lease.deinit(alloc);
-        var headers = try Headers.resolve(alloc, definition, lease.headers);
+        const extra = try std.mem.concat(alloc, ExtraHeader, &.{ lease.headers, added });
+        defer alloc.free(extra);
+        var headers = try Headers.resolve(alloc, definition, extra);
         defer headers.deinit(alloc);
         var result = try postAndClassify(alloc, definition, request, lease.token, &headers, payload, consume);
         if (result == .failed and result.failed.http_status == .unauthorized) {
@@ -206,7 +214,7 @@ pub fn send(alloc: Allocator, definition: *const definitions.Definition, request
     }
     const token = try tokenOf(definition, request);
     // Before anything is sent: a header that cannot be filled in fails here.
-    var headers = try Headers.resolve(alloc, definition, &.{});
+    var headers = try Headers.resolve(alloc, definition, added);
     defer headers.deinit(alloc);
     return postAndClassify(alloc, definition, request, token, &headers, payload, consume);
 }
@@ -374,7 +382,7 @@ pub fn freeIds(alloc: Allocator, ids: *std.ArrayList([]u8)) void {
     ids.deinit(alloc);
 }
 
-const ModelsResponse = struct {
+pub const ModelsResponse = struct {
     status: std.http.Status,
     /// A refusal's body can quote the key the request sent, so it is freed wiped.
     body: []u8,
@@ -390,6 +398,8 @@ const ModelsOperation = struct {
     url: []const u8,
     authorization: ?[]const u8,
     headers: []const std.http.Header,
+    /// A JSON body to POST; null asks with GET.
+    payload: ?[]const u8 = null,
 
     pub fn run(self: *@This()) !ModelsResponse {
         var request_headers: std.http.Client.Request.Headers = .{
@@ -397,6 +407,7 @@ const ModelsOperation = struct {
             .accept_encoding = .omit,
         };
         if (self.authorization) |value| request_headers.authorization = .{ .override = value };
+        if (self.payload != null) request_headers.content_type = .{ .override = "application/json" };
         const body_buffer = try self.alloc.alloc(u8, max_models_bytes + 1);
         defer self.alloc.free(body_buffer);
         var response_writer = std.Io.Writer.fixed(body_buffer);
@@ -406,7 +417,8 @@ const ModelsOperation = struct {
         defer self.alloc.free(extra);
         const result = client_mod.fetchWholeBodyOnOpenJob(.{
             .location = .{ .url = self.url },
-            .method = .GET,
+            .method = if (self.payload == null) .GET else .POST,
+            .payload = self.payload,
             .headers = request_headers,
             .extra_headers = extra,
             .response_writer = &response_writer,
@@ -424,6 +436,26 @@ const ModelsOperation = struct {
 /// A cut-off or broken answer is `malformed`; any other failure to get one is `transport`.
 fn modelsFailureFor(err: anyerror) ModelsFailure {
     return if (catalog_fetch_failure.classify(err).category == .malformed_response) .malformed else .transport;
+}
+
+/// One JSON request beside the model requests, to `path` after the base URL,
+/// with the token and headers of a connection whose helper supplies them.
+/// Caller owns the reply. Any status comes back as it is.
+pub fn callJson(alloc: Allocator, definition: *const definitions.Definition, cancel: *std.atomic.Value(bool), deadline: std.Io.Clock.Timestamp, path: []const u8, payload: ?[]const u8) !ModelsResponse {
+    if (comptime build_options.libvouy) return error.ConfiguredCommandAuthUnavailable;
+    if (definition.auth != .command) return error.ConfiguredProviderCredentialRequired;
+    var lease = try command_auth.token(alloc, commandConnection(definition), cancel, deadline);
+    defer lease.deinit(alloc);
+    var headers = try Headers.resolve(alloc, definition, lease.headers);
+    defer headers.deinit(alloc);
+    const authorization = try secret.allocPrint(alloc, "Bearer {s}", .{lease.token});
+    defer secret.zeroAndFree(alloc, authorization);
+    const url = try std.mem.concat(alloc, u8, &.{ definition.base_url, path });
+    defer alloc.free(url);
+    var operation = ModelsOperation{ .alloc = alloc, .url = url, .authorization = authorization, .headers = headers.list, .payload = payload };
+    const response = try client_mod.runBoundedHttpOperation(ModelsResponse, alloc, cancel, deadline, &operation);
+    if (response.status == .unauthorized) command_auth.refused(definition.binding_identity(), lease.gen);
+    return response;
 }
 
 /// Asks the connection's server for its model list (`GET {base_url}/models`)
@@ -540,6 +572,8 @@ pub fn parseModelIds(alloc: Allocator, body: []const u8) Allocator.Error!ModelsR
             else => continue,
         };
         definitions.validate_model_id(id) catch continue;
+        // GitHub Copilot lists every model it has and marks the ones an account cannot choose.
+        if (entry.object.get("model_picker_enabled")) |shown| if (shown == .bool and !shown.bool) continue;
         const slot = try seen.getOrPut(alloc, id);
         if (slot.found_existing) continue;
         const owned = try alloc.dupe(u8, id);
@@ -549,6 +583,14 @@ pub fn parseModelIds(alloc: Allocator, body: []const u8) Allocator.Error!ModelsR
         slot.key_ptr.* = owned;
     }
     return .{ .ids = ids };
+}
+
+test "a model the account cannot choose stays out of the list" {
+    const alloc = std.testing.allocator;
+    var result = try parseModelIds(alloc, "{\"data\":[{\"id\":\"a\",\"model_picker_enabled\":false},{\"id\":\"b\",\"model_picker_enabled\":true},{\"id\":\"c\"}]}");
+    defer freeIds(alloc, &result.ids);
+    try std.testing.expectEqual(@as(usize, 2), result.ids.items.len);
+    try std.testing.expectEqualStrings("b", result.ids.items[0]);
 }
 
 fn testParseAllocations(alloc: Allocator) !void {

@@ -1314,7 +1314,7 @@ impl VouyApp {
                         .text_size(px(12.))
                         .text_color(t.soft)
                         .child(icon("paperclip", 12., t.faint))
-                        .child(crate::view_steps::base(p))
+                        .child(crate::view_steps::shown_name(p))
                         .child(icon_button(("rm-att", i), "close", 10., cx, cx.listener(move |this, _, _, cx| {
                             this.attachments.retain(|a| a != &path);
                             cx.notify();

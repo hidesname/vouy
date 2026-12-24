@@ -61,6 +61,8 @@ pub struct Prefs {
     pub color_target: Option<&'static str>,
     pub cli_status: std::collections::HashMap<String, (bool, String)>,
     pub cli_checked: bool,
+    /// Local servers found on this computer, with their addresses.
+    pub local: Vec<(&'static str, String)>,
     pub pair_qr: Option<(String, std::path::PathBuf)>,
 }
 
@@ -139,6 +141,7 @@ impl Prefs {
                 color_target: None,
                 cli_status: std::collections::HashMap::new(),
                 cli_checked: false,
+                local: vec![],
                 pair_qr: None,
             },
             subs,
@@ -184,6 +187,7 @@ impl VouyApp {
         self.reload_providers();
         if section == Section::Providers {
             self.refresh_cli_status(cx);
+            self.refresh_local(cx);
         }
         self.prefs.engine_path = engine::binary().display().to_string();
         let (url, np) = config::proxy();
@@ -556,10 +560,7 @@ impl VouyApp {
     fn lead(&self, name: &str, model: &str, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         let slot = div().w(px(20.)).h(px(20.)).flex().flex_none().items_center().justify_center();
-        match crate::brand::provider_icon(name, model) {
-            Some(i) => slot.child(icon(&crate::brand::icon_path(i), 18., t.text)).into_any_element(),
-            None => slot.text_size(px(12.)).text_color(t.muted).child(name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()).into_any_element(),
-        }
+        slot.child(icon(&crate::brand::provider_mark(name, model), 18., t.text)).into_any_element()
     }
 
     fn host(url: &str) -> String {
@@ -652,12 +653,16 @@ impl VouyApp {
             .into_any_element()
     }
 
-    fn preset_row(&self, i: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn preset_row(&self, i: usize, local: Option<String>, cx: &mut Context<Self>) -> AnyElement {
         let p = &config::PRESETS[i];
+        let host = Self::host(local.as_deref().unwrap_or(p.url));
         let name = p.name;
         let needs_key = p.key;
         let right = self.link(SharedString::from(format!("preset-{name}")), tr(if needs_key { "Add key" } else { "Add" }), false, cx).on_click(cx.listener(move |this, _, window, cx| {
-            let res = config::add_preset(name);
+            let res = match &local {
+                Some(url) => config::add_local(name, url),
+                None => config::add_preset(name),
+            };
             if res.is_ok() && needs_key {
                 this.prefs.key_for = Some(name.to_string());
                 this.prefs.key.update(cx, |i, cx| i.clear(cx));
@@ -666,7 +671,7 @@ impl VouyApp {
             this.done(res, "Provider added", true, cx);
         }));
         let lead = self.lead(name, p.model, cx);
-        let row = self.row(p.label, Some(Self::host(p.url)), right.into_any_element(), cx);
+        let row = self.row(p.label, Some(host), right.into_any_element(), cx);
         div().flex().items_center().gap(px(12.)).child(lead).child(row.flex_1()).into_any_element()
     }
 
@@ -742,6 +747,18 @@ impl VouyApp {
             let map = task.await;
             let _ = this.update(cx, |app, cx| {
                 app.prefs.cli_status = map;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_local(&mut self, cx: &mut Context<Self>) {
+        let task = cx.background_executor().spawn(async { crate::model_catalog::local_servers() });
+        cx.spawn(async move |this, cx| {
+            let found = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.prefs.local = found;
                 cx.notify();
             });
         })
@@ -934,7 +951,14 @@ impl VouyApp {
                     })))
                     .into_any_element()
             };
-            rows.push(self.row(c.name, Some(sub), action, cx).into_any_element());
+            let brand = match c.binary {
+                "agy" => "gemini",
+                "muse" => "meta",
+                other => other,
+            };
+            let lead = self.lead(brand, "", cx);
+            let row = self.row(c.name, Some(sub), action, cx).flex_1().min_w_0();
+            rows.push(div().w_full().min_w_0().flex().items_center().gap(px(12.)).child(lead).child(row).into_any_element());
         }
         if !rows.is_empty() {
             out.push(self.group("Connect", rows, cx));
@@ -948,8 +972,11 @@ impl VouyApp {
             let p = &config::PRESETS[i];
             let dup_ollama = p.name == "ollama-local" && custom.iter().any(|c| c.name == "ollama");
             if !dup_ollama && !custom.iter().any(|c| c.name == p.name) && !oauth::supports(p.name) && hits(p.name, p.label) {
-                let to = if p.url.starts_with("http://localhost") { &mut local } else { &mut rows };
-                to.push(self.preset_row(i, cx));
+                if !p.url.starts_with("http://localhost") {
+                    rows.push(self.preset_row(i, None, cx));
+                } else if let Some((_, url)) = self.prefs.local.iter().find(|(name, _)| *name == p.name) {
+                    local.push(self.preset_row(i, Some(url.clone()), cx));
+                }
             }
         }
         if !local.is_empty() {
@@ -1720,7 +1747,7 @@ impl VouyApp {
             let srv_sub = if srv_on {
                 format!("Running on http://127.0.0.1:{port}")
             } else {
-                format!("Encrypted personal instance on port {port} (also via `vouy-app remote-serve`)")
+                format!("Off. Uses port {port} on this computer (also via `vouy-app remote-serve`)")
             };
             let tun_sub = if let Some(u) = tun_url.as_ref() {
                 u.clone()
@@ -1891,6 +1918,20 @@ impl VouyApp {
                             )
                     }))
                     .into_any_element(),
+                self.row(
+                    tr("Paired devices"),
+                    None,
+                    button("remote-sign-out", tr("Sign out all devices"), false, cx)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.prefs.pair_qr = None;
+                            let res = crate::remote_server::sign_out_all();
+                            this.done(res, "All devices signed out", false, cx);
+                        }))
+                        .into_any_element(),
+                    cx,
+                )
+                .when_none(&crate::remote_server::has_paired_devices().then_some(()), |d| d.hidden())
+                .into_any_element(),
                 self.row(
                     tr("Passkey pairing token"),
                     Some(tr("256-bit cryptographic token for pairing mobile or web clients (AES-256-GCM + salted auth).")),

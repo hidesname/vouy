@@ -545,7 +545,7 @@ impl VouyApp {
             .enumerate()
             .map(|(i, (session, at))| {
                 let newest = last.as_deref() == Some(session.as_str());
-                let (picture, ink) = if newest && failed { ("alert", t.danger) } else if newest && tide.running() { ("loading", t.muted) } else { ("check-circle", t.muted) };
+                let (picture, ink) = if newest && failed { ("alert", t.danger) } else if newest && tide.running() { ("loading", t.muted) } else { ("clock", t.muted) };
                 let text = if newest && failed { tr("Failed") } else if newest && tide.running() { tr("Running now") } else { tr("Finished") };
                 div()
                     .id(SharedString::from(format!("tide-ran-{i}")))
@@ -622,7 +622,7 @@ impl VouyApp {
         let (row_id, pause_id) = (id.clone(), id.clone());
         let result = tides::last_text(tide).map(|text| {
             let ink = if failed { t.danger } else { t.muted };
-            div().flex().items_center().justify_end().gap(px(5.)).text_size(px(12.)).text_color(ink).child(icon(if failed { "alert" } else { "check" }, 12., ink)).child(text)
+            div().flex().items_center().justify_end().gap(px(5.)).text_size(px(12.)).text_color(ink).when(failed, |d| d.child(icon("alert", 12., ink))).child(text)
         });
         div()
             .rounded(px(16.))

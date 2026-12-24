@@ -171,7 +171,7 @@ impl VouyApp {
         if on(PROMPTS) {
             out.push(entry("chat", tr("Saved prompts"), act.clone(), Act::Extra(PROMPTS)));
         }
-        for (key, ic, label) in [("memory", "mem-leaf", "What Vouy has learned"), ("review", "brands/github", "Review changes"), ("files", "tab-files", "Browse files")] {
+        for (key, ic, label) in [("memory", "memory", "What Vouy has learned"), ("review", "brands/github", "Review changes"), ("files", "tab-files", "Browse files")] {
             out.push(entry(ic, tr(label), act.clone(), Act::Tab(key)));
         }
         out.push(entry("folder-open", tr("Open folder"), act.clone(), Act::OpenFolder));

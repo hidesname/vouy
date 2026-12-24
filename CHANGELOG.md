@@ -6,6 +6,31 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.1.41] - 2026-12-23
+
+### Security
+- **Update as soon as you can.** Some of Vouy's own tools could run commands in Ask and Auto mode without asking first. They now ask, and the card shows everything that will run.
+- The computer tool no longer types into terminals.
+- The iMessage bridge ignores plain text messages, whose sender can be faked.
+- The personal server stays on this computer until you pair a device. Settings has a button that signs out all devices.
+- Opening a folder no longer runs programs named in its git settings, links in a chat can't start programs, and updates only download over HTTPS.
+
+### Added
+- **New Glide:** A small panel at the top of the screen and a new cursor. Glide reads the names of buttons and fields instead of taking pictures, plans several steps at once and uses far fewer tokens. It asks before it sends or deletes, stops when you take the mouse, and never types a password. Press Escape twice to stop. The panel is also on Windows.
+- **Whiteboard:** Vouy can see and edit the open board. There is an eraser, a delete button and a title you can change.
+- **27 more providers**, including Pollinations, ModelScope and io.net with free use, and OpenAI with an API key.
+- **GitHub Copilot Auto**, which picks a model your plan includes.
+- **Memory:** Tell Vouy a rule and it remembers it for the project or for everything.
+- **Review:** Pictures and other files without a text diff open in the viewer. Vouy can describe your changes, and it warns before committing files that look like secrets.
+- Icons for many more file types.
+
+### Fixed
+- GitHub Copilot failed with "missing Editor-Version header".
+- Opening a chat showed the home page for seconds first.
+- The text cursor in message boxes is thin and blinks.
+- "On this computer" lists only servers you have, and every provider has an icon.
+- Committing after a deleted or renamed file failed.
+
 ## [0.1.40] - 2026-12-23
 
 ### Added

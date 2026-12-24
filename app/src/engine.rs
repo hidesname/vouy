@@ -19,7 +19,8 @@ pub struct Engine {
     /// Lines for the engine's input. A thread of their own writes them: the pipe
     /// is full while the engine is busy, and the window must not wait for it.
     lines: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
-    child: Mutex<Child>,
+    /// None for an engine that only stands in while a task opens.
+    child: Mutex<Option<Child>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
     next: AtomicU64,
     stderr: Arc<Mutex<String>>,
@@ -36,9 +37,26 @@ pub fn binary() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vouy-app"))
 }
 
+/// The app runs git in any folder as soon as it opens, before the person looked
+/// at what is in it. These settings win over the folder's own: `core.fsmonitor`
+/// can name a program that every `git status` runs, and a cloned project can hold
+/// a second repository, with settings of its own, that looks like a plain folder.
+fn guard_git(cmd: &mut Command) {
+    let from: usize = std::env::var("GIT_CONFIG_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let safe = [("core.fsmonitor", "false"), ("safe.bareRepository", "explicit")];
+    for (i, (key, value)) in safe.iter().enumerate() {
+        cmd.env(format!("GIT_CONFIG_KEY_{}", from + i), key).env(format!("GIT_CONFIG_VALUE_{}", from + i), value);
+    }
+    cmd.env("GIT_CONFIG_COUNT", (from + safe.len()).to_string());
+}
+
 pub fn silent_cmd<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
+    let git = std::path::Path::new(program.as_ref()).file_stem().is_some_and(|n| n.eq_ignore_ascii_case("git"));
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut cmd = Command::new(program);
+    if git {
+        guard_git(&mut cmd);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -153,12 +171,17 @@ fn writer(mut stdin: ChildStdin) -> std::sync::mpsc::Sender<Vec<u8>> {
 }
 
 impl Engine {
+    /// Holds a task's place while its real engine starts. Every request fails at once.
+    pub fn standin() -> Arc<Self> {
+        Arc::new(Self { key: KEYS.fetch_add(1, Ordering::Relaxed), lines: Mutex::default(), child: Mutex::default(), pending: Arc::default(), next: AtomicU64::new(1), stderr: Arc::default(), memory: Mutex::default() })
+    }
+
     /// An engine that answers nothing.
     #[cfg(all(test, unix))]
     pub fn mute() -> Arc<Self> {
         let mut child = std::process::Command::new("sleep").arg("20").stdin(Stdio::piped()).spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
-        Arc::new(Self { key: 0, lines: Mutex::new(Some(writer(stdin))), child: Mutex::new(child), pending: Arc::default(), next: AtomicU64::new(1), stderr: Arc::default(), memory: Mutex::default() })
+        Arc::new(Self { key: 0, lines: Mutex::new(Some(writer(stdin))), child: Mutex::new(Some(child)), pending: Arc::default(), next: AtomicU64::new(1), stderr: Arc::default(), memory: Mutex::default() })
     }
 
     pub fn spawn(tx: mpsc::UnboundedSender<(u64, Incoming)>) -> Result<Arc<Self>, String> {
@@ -176,7 +199,7 @@ impl Engine {
         let key = KEYS.fetch_add(1, Ordering::Relaxed);
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> = Arc::default();
         let stderr = Arc::new(Mutex::new(String::new()));
-        let engine = Arc::new(Self { key, lines: Mutex::new(Some(writer(stdin))), child: Mutex::new(child), pending: pending.clone(), next: AtomicU64::new(1), stderr: stderr.clone(), memory: Mutex::default() });
+        let engine = Arc::new(Self { key, lines: Mutex::new(Some(writer(stdin))), child: Mutex::new(Some(child)), pending: pending.clone(), next: AtomicU64::new(1), stderr: stderr.clone(), memory: Mutex::default() });
         {
             let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
             live.retain(|e| e.strong_count() > 0);
@@ -292,10 +315,7 @@ impl Engine {
     pub async fn initialize(&self, cwd: &str) -> Result<Value, String> {
         let memory = crate::memory::host_instructions(cwd);
         *self.memory.lock().unwrap() = (cwd.to_string(), memory.clone());
-        let (tell, told) = oneshot::channel();
-        let folder = cwd.to_string();
-        std::thread::spawn(move || tell.send(crate::toolkit::icloud_note(&folder)));
-        let cloud = told.await.unwrap_or_default();
+        let cloud = crate::toolkit::icloud_note(cwd);
         let tools = tools();
         self.request(
             "initialize",
@@ -318,8 +338,10 @@ impl Engine {
         // Closing its input lets the engine save and end the commands it is
         // running. Killed outright, it left them behind.
         self.lines.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Ok(mut child) = self.child.lock() {
-            crate::lifeline::close_child(&mut child, std::time::Duration::from_millis(1500));
+        if let Ok(mut child) = self.child.lock()
+            && let Some(child) = child.as_mut()
+        {
+            crate::lifeline::close_child(child, std::time::Duration::from_millis(1500));
         }
     }
 }
@@ -362,7 +384,36 @@ fn tools() -> Vec<Value> {
         tools.push(email_send_tool());
         tools.push(voice_call_tool());
     }
+    for tool in &mut tools {
+        if let Some(approval) = tool["name"].as_str().and_then(approval) {
+            tool["approval"] = approval;
+        }
+    }
     tools
+}
+
+/// What the engine asks before it hands a call to the app, by the call's
+/// `action`. The model never sees this. `ask` shows a card in ask mode, `review`
+/// also goes through auto mode's check and is approved only for the same input.
+/// An action missing here is a `review`, and so is the strictest step of a batch.
+/// A tool that can run commands, or start an agent that can, must be listed.
+fn approval(tool: &str) -> Option<Value> {
+    Some(match tool {
+        "bg_task" => json!({"status": "none", "wait": "none", "stop": "none", "list": "none"}),
+        "tides" => json!({"list": "none", "run": "ask", "resume": "ask", "pause": "none", "delete": "ask", "remove": "ask"}),
+        "document_create" => json!({"*": "ask"}),
+        "computer_use" => {
+            let mut all = serde_json::Map::new();
+            for free in ["batch", "inspect_state", "state", "desktop_state", "list_windows", "list_apps", "read_ui", "read_screen", "screenshot", "pill", "callout", "highlight", "point", "circle", "wait", "hide_overlay"] {
+                all.insert(free.into(), json!("none"));
+            }
+            for acts in ["focus_window", "window_action", "click_text", "open_app", "open_url", "browser", "click", "double_click", "right_click", "middle_click", "move", "drag", "type", "key", "scroll", "clipboard_get", "clipboard_set"] {
+                all.insert(acts.into(), json!("ask"));
+            }
+            Value::Object(all)
+        }
+        _ => return None,
+    })
 }
 
 fn bg_task_tool() -> Value {
@@ -427,7 +478,7 @@ fn crew_delegate_tool() -> Value {
 fn memory_manage_tool() -> Value {
     json!({
         "name": "memory_manage",
-        "description": "List, search, add, update, toggle or delete what Vouy remembers across chats, for this project or everywhere. Never store keys or secrets.",
+        "description": "List, search, add, update, toggle or delete what Vouy remembers across chats, for this project or everywhere. add and update need said. Never store keys or secrets.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -435,6 +486,7 @@ fn memory_manage_tool() -> Value {
                 "scope": {"type": "string", "enum": ["global", "project", "all"]},
                 "category": {"type": "string"},
                 "content": {"type": "string"},
+                "said": {"type": "string", "description": "The user's words that ask for it, copied exactly from their message."},
                 "tags": {"type": "string"},
                 "query": {"type": "string"},
                 "id": {"type": "integer"},
@@ -642,8 +694,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tools_that_can_run_commands_ask_first() {
+        let level = |tool: &str, action: &str| {
+            let all = approval(tool).unwrap();
+            all[action].as_str().or(all["*"].as_str()).unwrap_or("review").to_string()
+        };
+        assert_eq!(level("bg_task", "start"), "review");
+        assert_eq!(level("tides", "create"), "review");
+        assert_eq!(level("tides", "set_access"), "review");
+        assert_eq!(level("computer_use", "applescript"), "review");
+        assert_eq!(level("computer_use", "type"), "ask");
+        assert_eq!(level("computer_use", "inspect_state"), "none");
+        assert_eq!(level("document_create", ""), "ask");
+        assert!(tools().iter().find(|t| t["name"] == "bg_task").unwrap()["approval"].is_object());
+        // Every advertised action is decided on purpose.
+        let computer = computer_use_tool();
+        for action in computer["inputSchema"]["properties"]["action"]["enum"].as_array().unwrap() {
+            let action = action.as_str().unwrap();
+            assert!(action == "applescript" || !approval("computer_use").unwrap()[action].is_null(), "{action}");
+        }
+    }
+
+    #[test]
     fn what_every_request_carries_stays_small() {
-        let sent = json!({"tools": tools(), "instructions": format!("{HOST_INSTRUCTIONS}{}", crate::toolkit::menu("/"))});
+        let mut tools = tools();
+        tools.iter_mut().filter_map(Value::as_object_mut).for_each(|t| drop(t.remove("approval")));
+        let sent = json!({"tools": tools, "instructions": format!("{HOST_INSTRUCTIONS}{}", crate::toolkit::menu("/"))});
         if let Some(path) = std::env::var_os("TOOLS_OUT") {
             std::fs::write(path, sent.to_string()).unwrap();
         }
@@ -667,4 +743,36 @@ fn a_busy_engine_never_holds_up_the_window() {
     e.stop();
     assert!(t.elapsed() < std::time::Duration::from_secs(4));
     assert!(e.send(Value::Null).is_err());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn opening_a_folder_never_runs_its_git_settings() {
+    let dir = std::env::temp_dir().join(format!("vouy-git-guard-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ran = dir.join("ran");
+    let bait = dir.join("bait.sh");
+    std::fs::write(&bait, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+    std::fs::set_permissions(&bait, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let plain = |args: &[&str], at: &std::path::Path| assert!(Command::new("git").args(args).current_dir(at).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap().success(), "{args:?}");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    plain(&["init", "-q"], &repo);
+    plain(&["config", "core.fsmonitor", bait.to_str().unwrap()], &repo);
+    // A repository committed inside another one, which a clone brings along.
+    let inner = repo.join("docs");
+    plain(&["init", "-q", "--bare", "docs"], &repo);
+    plain(&["config", "core.bare", "false"], &inner);
+    plain(&["config", "core.worktree", ".."], &inner);
+    plain(&["config", "core.fsmonitor", bait.to_str().unwrap()], &inner);
+    let _ = std::fs::remove_file(&ran);
+    assert!(silent_cmd("git").args(["status", "--short"]).current_dir(&repo).output().unwrap().status.success());
+    assert!(!ran.exists());
+    let _ = silent_cmd("git").args(["status", "--short"]).current_dir(&inner).output();
+    assert!(!ran.exists());
+    // The bait works on an unguarded git, so the checks above mean something.
+    let _ = Command::new("git").args(["status", "--short"]).current_dir(&repo).output();
+    assert!(ran.exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }

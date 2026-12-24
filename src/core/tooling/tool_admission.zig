@@ -185,6 +185,24 @@ fn registeredTerminalCallReadsOnly(
     };
 }
 
+/// What a host tool declared for this call; `none` for any other tool.
+fn hostApprovalLevel(input: Input, arena: Allocator, call: ToolCall) !tool_dispatch.HostApprovalLevel {
+    const tool = registeredTool(input, call.name) orelse return .none;
+    if (tool.executor_kind != .host) return .none;
+    const approval = tool.host_approval orelse return .none;
+    return approval.levelFor(arena, call.arguments_json);
+}
+
+/// A host tool's permission target: its name, and for a call that needs a
+/// review also what the call holds, so an approval to run one command never
+/// covers another. A hash, since grants read `*` in a target as a wildcard.
+fn hostPermissionTarget(input: Input, arena: Allocator, call: ToolCall) ![]u8 {
+    if (try hostApprovalLevel(input, arena, call) != .review) return arena.dupe(u8, call.name);
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(call.arguments_json, &digest, .{});
+    return arena.print("{s}#{x}", .{ call.name, &digest });
+}
+
 fn toolApprovalPolicy(input: Input, name: []const u8) tool_dispatch.ApprovalPolicy {
     return if (registeredTool(input, name)) |spec| spec.approval_policy else .standard;
 }
@@ -1648,7 +1666,8 @@ fn resolveOrdinaryPermissionOutcome(
         );
         if (default_outcome.execution_authority != null or default_outcome.tool_failure != null) return default_outcome;
     }
-    if (toolApprovalPolicy(input, call.name) == .ask_only) {
+    const host_level = try hostApprovalLevel(input, arena, call);
+    if (toolApprovalPolicy(input, call.name) == .ask_only or host_level == .ask) {
         return if (permission_mode == .auto)
             ordinaryPermissionOutcome(.once)
         else
@@ -1661,7 +1680,7 @@ fn resolveOrdinaryPermissionOutcome(
     {
         return ordinaryPermissionOutcome(.once);
     }
-    if (!command_call and !toolRequiresApproval(input, call.name) and !is_dynamic_tool) {
+    if (!command_call and !toolRequiresApproval(input, call.name) and !is_dynamic_tool and host_level != .review) {
         return ordinaryPermissionOutcome(.once);
     }
 
@@ -4398,7 +4417,7 @@ fn permissionTargetsForCall(input: Input, arena: Allocator, call: ToolCall) !per
     if (tool.executor_kind == .host) {
         const items = try arena.alloc(permissions.PermissionCallTarget, 1);
         errdefer arena.free(items);
-        items[0] = .{ .role = "target", .path = try arena.dupe(u8, call.name) };
+        items[0] = .{ .role = "target", .path = try hostPermissionTarget(input, arena, call) };
         return .{ .items = items };
     }
     var permission_call = call;
@@ -4451,7 +4470,7 @@ pub fn permissionTargetForCall(input: Input, arena: Allocator, raw_call: ToolCal
     }
     // A host tool that reuses a reserved file-mutation name has no typed
     // mutation target; its permission target is its own name.
-    if (tool.executor_kind == .host) return arena.dupe(u8, call.name);
+    if (tool.executor_kind == .host) return hostPermissionTarget(input, arena, call);
     return permissions.permissionTargetForCallInScope(
         arena,
         accessScope(input),
@@ -6525,6 +6544,44 @@ test "file mutation decode steps aside for a host tool reusing a reserved name" 
         .arguments_json = "{\"path\":\"note.txt\",\"content\":\"hi\"}",
     }, .{ .tool_registry = .{ .tools = tools[0..] }, .workspace_root = "/tmp" });
     try std.testing.expect(exec_host == .not_file_mutation);
+}
+
+test "a host tool that can run a command asks before it does" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.permission_prompter = null;
+
+    var host = test_builtin_tools.read_file;
+    host.name = "bg_task";
+    host.executor_kind = .host;
+    host.permission_target_kind = .none;
+    host.host_approval = .{ .by_action = &.{ .{ .action = "list", .level = .none }, .{ .action = "click", .level = .ask } } };
+    input.tool_registry = .{ .tools = &.{host} };
+
+    const start: ToolCall = .{ .id = "s", .name = "bg_task", .arguments_json = "{\"action\":\"start\",\"command\":\"rm *\"}" };
+    const other: ToolCall = .{ .id = "o", .name = "bg_task", .arguments_json = "{\"action\":\"start\",\"command\":\"rm -rf /\"}" };
+    const list: ToolCall = .{ .id = "l", .name = "bg_task", .arguments_json = "{\"action\":\"list\"}" };
+    const click: ToolCall = .{ .id = "c", .name = "bg_task", .arguments_json = "{\"action\":\"click\"}" };
+
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, (try requestPermissionOutcome(input, arena, start, .ask, &.{})).decision);
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, (try requestPermissionOutcome(input, arena, click, .ask, &.{})).decision);
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, list, .ask, &.{})).decision);
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, click, .auto, &.{})).decision);
+    try std.testing.expect((try requestPermissionOutcome(input, arena, start, .auto, &.{})).decision != .once);
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, start, .yolo, &.{})).decision);
+
+    // "Always" for one command is not an approval of the next one.
+    const grants = try permissions.suggestedSessionGrants(arena, "/tmp/workspace", "bg_task", try permissionTargetForCall(input, arena, start), .none, shell_snapshot.processOwner().approvalEpoch());
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, start, .ask, grants)).decision);
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, (try requestPermissionOutcome(input, arena, other, .ask, grants)).decision);
+    // Nor is "always" for the tool's lighter calls.
+    const light = try permissions.suggestedSessionGrants(arena, "/tmp/workspace", "bg_task", try permissionTargetForCall(input, arena, click), .none, shell_snapshot.processOwner().approvalEpoch());
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, click, .ask, light)).decision);
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, (try requestPermissionOutcome(input, arena, start, .ask, light)).decision);
 }
 
 test "file mutation decode rejects a registered tool that is not a mutation" {

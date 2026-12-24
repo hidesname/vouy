@@ -131,10 +131,18 @@ pub fn handles_match(configured: &str, incoming: &str) -> bool {
     if a == b {
         return true;
     }
-    if a.len() >= 10 && b.len() >= 10 && a[a.len() - 10..] == b[b.len() - 10..] {
-        return true;
-    }
-    a.len() >= 7 && b.len() >= 7 && (a.ends_with(&b) || b.ends_with(&a))
+    // Messages names a sender by the full number, `+` and country first. A
+    // number saved without its country matches one with it, and nothing looser:
+    // the sender gives this computer orders.
+    let full = |s: &str| s.trim_start().starts_with('+');
+    let (long, short) = match (full(configured), full(incoming)) {
+        (true, false) => (&a, &b),
+        (false, true) => (&b, &a),
+        _ => return false,
+    };
+    // The 0 a country puts before its own numbers is dropped after the `+`.
+    let short = short.strip_prefix("00").or_else(|| short.strip_prefix('0')).unwrap_or(short);
+    short.len() >= 8 && long.strip_suffix(short).is_some_and(|country| country.len() <= 3)
 }
 
 pub fn parse_project_route(text: &str) -> MessageRoute {
@@ -410,6 +418,16 @@ fn run_engine_reply(workspace: &Path, task: &str, dynamic_mode: bool) -> String 
     }
 }
 
+/// Only iMessage says who really sent it. The sender of an SMS is free text that
+/// anyone can set to the user's own number, so those are never orders.
+#[cfg(any(target_os = "macos", test))]
+const NEW_MESSAGES: &str = "SELECT m.ROWID, CASE WHEN m.service = 'iMessage' THEN COALESCE(m.text, '') ELSE '' END, COALESCE(h.id, '') \
+     FROM message m \
+     LEFT JOIN handle h ON m.handle_id = h.ROWID \
+     WHERE m.is_from_me = 0 AND m.ROWID > ?1 \
+     ORDER BY m.ROWID ASC \
+     LIMIT 20";
+
 pub fn poll_once() {
     #[cfg(not(target_os = "macos"))]
     {}
@@ -431,14 +449,7 @@ pub fn poll_once() {
             let _ = crate::db::set_pref("imessage_last_rowid", json!(current_max));
             return;
         };
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT m.ROWID, COALESCE(m.text, ''), COALESCE(h.id, '') \
-             FROM message m \
-             LEFT JOIN handle h ON m.handle_id = h.ROWID \
-             WHERE m.is_from_me = 0 AND m.ROWID > ?1 \
-             ORDER BY m.ROWID ASC \
-             LIMIT 20",
-        ) else {
+        let Ok(mut stmt) = conn.prepare(NEW_MESSAGES) else {
             return;
         };
         let Ok(rows) = stmt.query_map([last_rowid], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))) else {
@@ -740,6 +751,26 @@ mod tests {
         assert!(!handles_match("+15550102000", "+15550109999"));
         assert!(!handles_match("me@icloud.com", "other@icloud.com"));
         assert!(!handles_match("", "5550102000"));
+        assert!(handles_match("06 12 34 56 78", "+33612345678"));
+        // The same last digits in another country are another person.
+        assert!(!handles_match("+15550102000", "+445550102000"));
+        assert!(!handles_match("+15550102000", "0102000"));
+        assert!(!handles_match("5550102000", "+99995550102000"));
+    }
+
+    #[test]
+    fn a_text_message_cannot_give_orders() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE handle (id TEXT); CREATE TABLE message (text TEXT, handle_id INTEGER, is_from_me INTEGER, service TEXT);
+             INSERT INTO handle VALUES ('+15550102000');
+             INSERT INTO message VALUES ('spoofed', 1, 0, 'SMS'), ('unknown', 1, 0, NULL), ('mine', 1, 0, 'iMessage'), ('reply', 1, 1, 'iMessage');",
+        )
+        .unwrap();
+        let mut stmt = db.prepare(NEW_MESSAGES).unwrap();
+        let rows: Vec<(i64, String)> = stmt.query_map([0], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().flatten().collect();
+        // The others still move the place it reads from.
+        assert_eq!(rows, [(1, String::new()), (2, String::new()), (3, "mine".into())]);
     }
 
     #[test]

@@ -43,6 +43,9 @@ struct TunnelState {
 struct ServerState {
     stop: Option<Arc<AtomicBool>>,
     running: bool,
+    /// Whether other devices on the network can reach it, or only this one.
+    lan: bool,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 pub struct RateLimiter {
@@ -104,7 +107,7 @@ fn global_rate_limiter() -> Arc<RateLimiter> {
 }
 
 fn server_state() -> &'static Mutex<ServerState> {
-    SERVER_STATE.get_or_init(|| Mutex::new(ServerState { stop: None, running: false }))
+    SERVER_STATE.get_or_init(|| Mutex::new(ServerState { stop: None, running: false, lan: false, thread: None }))
 }
 
 fn tunnel_state() -> &'static (Mutex<TunnelState>, Condvar) {
@@ -269,6 +272,20 @@ fn update_remote_json<T, F: FnOnce(&mut Value) -> Result<T, String>>(f: F) -> Re
     Ok(out)
 }
 
+/// Ends every session and forgets every paired device.
+pub fn sign_out_all() -> Result<(), String> {
+    update_remote_json(|d| {
+        d["passkey_hashes"] = json!([]);
+        d["session_secret"] = Value::Null;
+        d["lan"] = json!(false);
+        Ok(())
+    })
+}
+
+pub fn has_paired_devices() -> bool {
+    read_remote_json()["passkey_hashes"].as_array().is_some_and(|a| !a.is_empty())
+}
+
 fn read_remote_json() -> Value {
     let _guard = file_lock().lock().unwrap_or_else(|e| e.into_inner());
     read_remote_json_unlocked(&remote_json_path())
@@ -419,14 +436,17 @@ fn verify_passkey(token: &str) -> bool {
 }
 
 pub fn set_password(password: &str) -> Result<(), String> {
-    if password.is_empty() {
-        return Err("Password cannot be empty".into());
+    // Anyone who can reach the server may guess at it.
+    if password.chars().count() < 8 {
+        return Err(crate::i18n::tr("Use at least 8 characters").to_string());
     }
     let salt: [u8; 16] = random_bytes()?;
     let hash = hash_password(&salt, password.as_bytes());
     update_remote_json(|doc| {
         doc["password_salt"] = json!(URL_SAFE_NO_PAD.encode(salt));
         doc["password_hash"] = json!(URL_SAFE_NO_PAD.encode(hash));
+        // A new password signs out whoever signed in with the old one.
+        doc["session_secret"] = Value::Null;
         let _ = ensure_session_secret(doc)?;
         Ok(())
     })
@@ -452,8 +472,11 @@ pub fn has_password() -> bool {
     doc["password_salt"].as_str().is_some_and(|s| !s.is_empty()) && doc["password_hash"].as_str().is_some_and(|s| !s.is_empty())
 }
 
+/// A new device's token. Empty, which no server accepts, if the system gives no
+/// random bytes.
 pub fn generate_passkey_token() -> String {
-    let raw: [u8; 32] = random_bytes().unwrap_or([0u8; 32]);
+    let Ok(raw) = random_bytes::<32>() else { return String::new() };
+    let lan = tunnel_url().is_none();
     let token = URL_SAFE_NO_PAD.encode(raw);
     let digest = URL_SAFE_NO_PAD.encode(sha256_bytes(token.as_bytes()));
     let _ = update_remote_json(|doc| {
@@ -463,9 +486,16 @@ pub fn generate_passkey_token() -> String {
         if let Some(arr) = doc["passkey_hashes"].as_array_mut() {
             arr.push(json!(digest));
         }
+        // Without a tunnel the device comes over the local network.
+        if lan {
+            doc["lan"] = json!(true);
+        }
         let _ = ensure_session_secret(doc)?;
         Ok(())
     });
+    if lan {
+        open_to_lan();
+    }
     token
 }
 
@@ -897,6 +927,25 @@ fn bearer_token(headers: &HashMap<String, String>) -> Option<&str> {
     if scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() { Some(token) } else { None }
 }
 
+/// Whether a real path is in the sandbox or a project the person opened.
+fn in_reach(path: &Path) -> bool {
+    std::fs::canonicalize(sandbox_dir()).is_ok_and(|s| path.starts_with(s))
+        || crate::threads::load().iter().any(|p| std::fs::canonicalize(&p.path).is_ok_and(|cp| path.starts_with(&cp)))
+}
+
+/// An address on this computer or its local network, never the internet. The
+/// app's server speaks plain HTTP, so anything further goes through a tunnel.
+fn is_near(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            // 100.64/10 is what Tailscale gives its devices.
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || (a == 100 && (64..128).contains(&b))
+        }
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
 fn handle_client(mut stream: TcpStream, peer_ip: String, rate_limiter: Arc<RateLimiter>) {
     let req = match read_http_request(&mut stream) {
         Ok(r) => r,
@@ -916,7 +965,6 @@ fn handle_client(mut stream: TcpStream, peer_ip: String, rate_limiter: Arc<RateL
             "ok": true,
             "version": env!("CARGO_PKG_VERSION"),
             "remote_control": remote_control_enabled(),
-            "sandbox": sandbox_dir().display().to_string(),
         });
         write_http_response(&mut stream, 200, origin, Some(&body));
         return;
@@ -1033,10 +1081,7 @@ fn handle_client(mut stream: TcpStream, peer_ip: String, rate_limiter: Arc<RateL
                             write_http_response(&mut stream, 400, origin, Some(&json!({"ok": false, "error": "Working directory does not exist"})));
                             return;
                         };
-                        let in_projects = crate::threads::load().iter().any(|p| {
-                            std::fs::canonicalize(&p.path).is_ok_and(|cp| canon.starts_with(&cp))
-                        });
-                        if !canon.starts_with(&canon_sb) && !in_projects {
+                        if !in_reach(&canon) {
                             write_http_response(&mut stream, 403, origin, Some(&json!({"ok": false, "error": "Working directory must be inside sandbox or a registered project"})));
                             return;
                         }
@@ -1053,6 +1098,13 @@ fn handle_client(mut stream: TcpStream, peer_ip: String, rate_limiter: Arc<RateL
                 let body_json: Value = serde_json::from_slice(&req.body).unwrap_or_else(|_| json!({}));
                 let text = body_json.get("text").and_then(|v| v.as_str());
                 let file = body_json.get("file").and_then(|v| v.as_str()).map(std::path::PathBuf::from);
+                // Sending a file takes it off this computer, so it follows the rules of a task.
+                if let Some(file) = &file
+                    && !(remote_control_enabled() && std::fs::canonicalize(file).is_ok_and(|f| in_reach(&f)))
+                {
+                    write_http_response(&mut stream, 403, origin, Some(&json!({"ok": false, "error": "File must be inside sandbox or a registered project, with remote control on"})));
+                    return;
+                }
                 match crate::integrations::send_telegram_proactive(text, file.as_deref()) {
                     Ok(()) => write_http_response(&mut stream, 200, origin, Some(&json!({"ok": true}))),
                     Err(e) => write_http_response(&mut stream, 400, origin, Some(&json!({"ok": false, "error": e}))),
@@ -1130,11 +1182,12 @@ fn handle_client(mut stream: TcpStream, peer_ip: String, rate_limiter: Arc<RateL
     write_http_response(&mut stream, 404, origin, Some(&json!({"ok": false, "error": "Not found"})));
 }
 
-fn serve_listener(listener: TcpListener, stop: Arc<AtomicBool>, rate_limiter: Arc<RateLimiter>) {
+fn serve_listener(listener: TcpListener, stop: Arc<AtomicBool>, rate_limiter: Arc<RateLimiter>, near_only: bool) {
     let clients=Arc::new(());
     let _ = listener.set_nonblocking(true);
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
+            Ok((_, addr)) if near_only && !is_near(addr.ip()) => {}
             Ok((mut stream, addr)) => {
                 if Arc::strong_count(&clients)>16 {
                     let _=stream.set_write_timeout(Some(Duration::from_millis(150)));
@@ -1164,27 +1217,49 @@ fn serve_listener(listener: TcpListener, stop: Arc<AtomicBool>, rate_limiter: Ar
 pub fn serve(host: &str, port: u16) -> Result<(), String> {
     let listener = TcpListener::bind((host, port)).map_err(|e| format!("Failed to bind {host}:{port}: {e}"))?;
     let stop = Arc::new(AtomicBool::new(false));
-    serve_listener(listener, stop, global_rate_limiter());
+    serve_listener(listener, stop, global_rate_limiter(), false);
     Ok(())
 }
 
+/// Whether a device was paired over the local network. Older versions did not
+/// record it, so a paired device from then keeps its way in.
+fn lan_wanted() -> bool {
+    let doc = read_remote_json();
+    doc["lan"].as_bool().unwrap_or_else(|| doc["passkey_hashes"].as_array().is_some_and(|a| !a.is_empty()))
+}
+
+/// Serves this computer, and its local network once a device was paired there.
 pub fn start_local_background(port: u16) -> Result<(), String> {
+    start_background(port, lan_wanted())
+}
+
+fn start_background(port: u16, lan: bool) -> Result<(), String> {
     let mut state = server_state().lock().unwrap_or_else(|e| e.into_inner());
     if state.running {
         return Ok(());
     }
-    let listener = TcpListener::bind(("0.0.0.0", port)).map_err(|e| format!("Failed to bind 0.0.0.0:{port}: {e}"))?;
+    let host = if lan { "0.0.0.0" } else { "127.0.0.1" };
+    let listener = TcpListener::bind((host, port)).map_err(|e| format!("Failed to bind {host}:{port}: {e}"))?;
     let stop = Arc::new(AtomicBool::new(false));
     state.stop = Some(stop.clone());
     state.running = true;
+    state.lan = lan;
     let rl = global_rate_limiter();
-    std::thread::spawn(move || {
-        serve_listener(listener, stop, rl);
-        let mut s = server_state().lock().unwrap_or_else(|e| e.into_inner());
-        s.running = false;
-        s.stop = None;
-    });
+    state.thread = Some(std::thread::spawn(move || serve_listener(listener, stop, rl, true)));
     Ok(())
+}
+
+/// Lets a device that was just paired over the network in, when the server
+/// runs for this computer alone.
+fn open_to_lan() {
+    let local_only = {
+        let state = server_state().lock().unwrap_or_else(|e| e.into_inner());
+        state.running && !state.lan
+    };
+    if local_only {
+        stop_local_background();
+        let _ = start_background(server_port(), true);
+    }
 }
 
 fn collect_remote_models() -> (Option<String>, Vec<Value>) {
@@ -1253,6 +1328,10 @@ pub fn stop_local_background() {
         stop.store(true, Ordering::Relaxed);
     }
     state.running = false;
+    // It looks at `stop` every few milliseconds. The port is free once it ended.
+    if let Some(thread) = state.thread.take() {
+        let _ = thread.join();
+    }
 }
 
 pub fn is_running() -> bool {
@@ -1418,7 +1497,7 @@ mod tests {
         let rl = Arc::new(RateLimiter::new());
         let stop_bg = stop.clone();
         let rl_bg = rl.clone();
-        let handle = std::thread::spawn(move || serve_listener(listener, stop_bg, rl_bg));
+        let handle = std::thread::spawn(move || serve_listener(listener, stop_bg, rl_bg, true));
 
         let (code, head, health) = http_request(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert_eq!(code, 200);
@@ -1487,7 +1566,7 @@ mod tests {
         let rl = Arc::new(RateLimiter::new());
         let stop_bg = stop.clone();
         let rl_bg = rl.clone();
-        let handle = std::thread::spawn(move || serve_listener(listener, stop_bg, rl_bg));
+        let handle = std::thread::spawn(move || serve_listener(listener, stop_bg, rl_bg, true));
 
         let body = r#"{"name":"daily-brief","prompt":"include test status"}"#;
         let unauth_req = format!(
@@ -1527,5 +1606,60 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn only_this_network_reaches_the_app_and_only_once_paired() {
+        for near in ["127.0.0.1", "192.168.1.9", "10.0.0.2", "172.16.0.1", "169.254.1.1", "100.100.1.1", "::1", "fe80::1", "fd00::1", "::ffff:192.168.1.9"] {
+            assert!(is_near(near.parse().unwrap()), "{near}");
+        }
+        for far in ["8.8.8.8", "100.128.0.1", "172.32.0.1", "2606:4700::1", "::ffff:8.8.8.8"] {
+            assert!(!is_near(far.parse().unwrap()), "{far}");
+        }
+        let _g = TEST_GUARD.get_or_init(|| StdMutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+        let _env = TestEnv::new("lan");
+        set_password("long-enough-password").unwrap();
+        assert!(!lan_wanted(), "a password alone keeps the server on this computer");
+        generate_passkey_token();
+        assert!(lan_wanted());
+        // Devices paired before this was recorded keep their way in.
+        update_remote_json(|d| { d.as_object_mut().unwrap().remove("lan"); Ok(()) }).unwrap();
+        assert!(lan_wanted());
+    }
+
+    #[test]
+    fn a_new_password_signs_out_old_sessions() {
+        let _g = TEST_GUARD.get_or_init(|| StdMutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+        let _env = TestEnv::new("rotate");
+        assert!(set_password("short").is_err());
+        set_password("first-password").unwrap();
+        let old = issue_session_token().unwrap();
+        assert!(verify_bearer(&old));
+        set_password("second-password").unwrap();
+        assert!(!verify_bearer(&old));
+        assert!(verify_bearer(&issue_session_token().unwrap()));
+        assert!(!verify_bearer(""));
+    }
+
+    #[test]
+    fn a_paired_device_cannot_take_any_file() {
+        let _g = TEST_GUARD.get_or_init(|| StdMutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+        let env = TestEnv::new("notify");
+        let token = generate_passkey_token();
+        let secret = env.dir.join("secret.txt");
+        std::fs::write(&secret, "x").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = { let stop = stop.clone(); std::thread::spawn(move || serve_listener(listener, stop, Arc::new(RateLimiter::new()), true)) };
+        let body = json!({"file": secret}).to_string();
+        let ask = || http_request(addr, &format!("POST /api/notify HTTP/1.1\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}", body.len())).0;
+        assert_eq!(ask(), 403);
+        set_remote_control_enabled(true);
+        assert_eq!(ask(), 403);
+        let (_, _, health) = http_request(addr, "GET /health HTTP/1.1\r\n\r\n");
+        assert!(health.get("sandbox").is_none());
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
     }
 }

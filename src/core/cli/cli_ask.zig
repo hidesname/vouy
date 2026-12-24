@@ -519,6 +519,12 @@ noinline fn failPromptRunResultDynamic(err: anyerror) anyerror!PromptRunResult {
     return err;
 }
 
+test "--bare never saves and needs no other flag" {
+    var bare = try parseOptionsWithStdin(std.testing.allocator, &.{ "--bare", "--system", "Be brief", "hello" }, .tty);
+    defer bare.deinit(std.testing.allocator);
+    try std.testing.expect(bare.bare and bare.no_save);
+}
+
 test "prompt result failure writer preserves exact error type and identity" {
     const failure = failPromptRunResult(error.ImageIdOverflow);
     try std.testing.expect(@TypeOf(failure) == error{ImageIdOverflow}!PromptRunResult);
@@ -543,6 +549,8 @@ const AskOptions = struct {
     timeout_ms: ?usize = null,
     quiet: bool = false,
     no_save: bool = false,
+    /// Only `--system` and the prompt reach the model.
+    bare: bool = false,
     no_color: bool = false,
     /// `--config key=value` values in order; a later one for a key wins. They
     /// borrow from the arguments.
@@ -729,6 +737,7 @@ const OutputMode = enum {
 };
 
 const RunOptions = struct {
+    bare: bool = false,
     custom_system: bool = false,
     output_mode: OutputMode,
     prompt_permissions: bool = false,
@@ -923,6 +932,8 @@ const AskContext = struct {
     typed_error_code: ?[]const u8 = null,
     auth_failure: ?auth_runtime.FailureSnapshot = null,
     output_mode: OutputMode = .raw,
+    /// `--bare`: the answer also streams as `text` events.
+    bare: bool = false,
     prompt_permissions: bool = false,
     presenter: ?*ask_presentation.Runtime = null,
     pending_tool_progress: std.ArrayList(PendingToolProgress) = .empty,
@@ -1944,6 +1955,7 @@ fn runWithParsedOptions(
         .command_timeout_ms = options.timeout_ms,
         .save_session = !options.no_save,
         .custom_system = options.system_prompt_override != null,
+        .bare = options.bare,
         .resume_target = options.resume_target,
         .color_enabled = !no_color,
         .provider_override = options.agent.provider,
@@ -2407,7 +2419,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     ctx.permission_mode = permission_mode;
     ctx.mode_id = mode_id;
     ctx.permission_rules = try takeCorePermissionRules(alloc, &startup);
-    ctx.context_enabled = startup.context_enabled;
+    ctx.bare = options.bare;
+    ctx.context_enabled = startup.context_enabled and !options.bare;
     ctx.workspace_capture = startup.workspace_capture;
     ctx.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
         .enabled = startup.experimental_hooks,
@@ -2701,7 +2714,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     scope.authorized_image_catalog = authorized_image_catalog;
 
     try ctx.checkCancellation();
-    ctx.loaded_skills = try options.deps.load_skills(
+    if (!options.bare) ctx.loaded_skills = try options.deps.load_skills(
         alloc,
         startup.workspace_root,
         cfg.skill_root_policy,
@@ -2711,7 +2724,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     skill_runtime.traceDiagnostics("ask_startup", loaded_skills.diagnostics);
     ctx.skills_dir = loaded_skills.dir;
     loaded_skills.dir = &.{};
-    if (startup.context_enabled) {
+    if (ctx.context_enabled) {
         try ctx.checkCancellation();
         var instructions: runtime_user_hooks.InstructionFilterState = .{ .lifecycle = ctx.lifecycleContext() };
         ctx.context_snapshot = try ctx.deps.context_registry.gatherDefaultSnapshot(alloc, .{
@@ -2725,10 +2738,10 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     }
 
     try ctx.checkCancellation();
-    if (options.deps.load_mcp_host) |load_host| {
+    if (!options.bare) if (options.deps.load_mcp_host) |load_host| {
         ctx.mcp_host = try load_host(alloc, startup.workspace_root, ctx.toolRegistry(), .{ .questions = ctx.mcp_elicitation_capabilities });
         if (ctx.mcp_host) |h| try reportUnapprovedMcpServers(&ctx, h);
-    }
+    };
     try ctx.checkCancellation();
     const session_child_capability = ctx.sessionChildCapability();
     var tool_projection = try buildAskGatewayToolProjection(alloc, ctx.cfg.mode_registry, options.deps.tool_set, ctx.mode_id, .{
@@ -2788,17 +2801,17 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     scope.toolbox_arena_state = &toolbox_arena_state;
     const toolbox_mcp_servers = try toolboxMcpServerNames(toolbox_arena_state.allocator(), &ctx);
     const turn_config: agent_runtime.Config = .{
-        .system_prompt = if (!options.custom_system and std.mem.eql(u8, ctx.model, "apple-on-device")) "Answer directly. Use tools for requested changes. Stop when done." else cfg.prompt_policy.system_prompt,
-        .model_prompt_overlay = cfg.prompt_policy.modelPromptOverlay(ctx.model),
+        .system_prompt = if (options.bare and !options.custom_system) "" else if (!options.custom_system and std.mem.eql(u8, ctx.model, "apple-on-device")) "Answer directly. Use tools for requested changes. Stop when done." else cfg.prompt_policy.system_prompt,
+        .model_prompt_overlay = if (options.bare) null else cfg.prompt_policy.modelPromptOverlay(ctx.model),
         .skill_catalog = .{ .skills = loaded_skills.skills, .diagnostics = loaded_skills.diagnostics },
         .toolbox_mcp_servers = toolbox_mcp_servers,
-        .toolbox_behind = tool_projection.toolbox_builtins,
+        .toolbox_behind = if (options.bare) &.{} else tool_projection.toolbox_builtins,
         .gateway_retry_count = cfg.gateway_retry_count,
         .gateway_chat_url = cfg.gateway_chat_url,
-        .advertised_tool_names = tool_projection.advertised_names,
-        .advertised_functions = tool_projection.advertised_functions,
+        .advertised_tool_names = if (options.bare) &.{} else tool_projection.advertised_names,
+        .advertised_functions = if (options.bare) &.{} else tool_projection.advertised_functions,
         .provider_capabilities = cfg.provider_set.select(ctx.provider).capabilities,
-        .custom_tool_guidance = tool_projection.custom_guidance,
+        .custom_tool_guidance = if (options.bare) "" else tool_projection.custom_guidance,
         .agent_step_limit = startup.agent_step_limit,
         .cancel_flag = ctx.cancelFlag(),
         .recovery_retry_budget_ms = recovery_policy.retryBudgetFromValue(io_mod.getenv("VOUY_TEST_RECOVERY_RETRY_BUDGET_MS")),
@@ -4574,6 +4587,11 @@ fn writeRawAssistantBytes(ctx: *AskContext, text: []const u8) !void {
         if (hasNonWhitespaceByte(text)) ctx.has_model_output = true;
     }
     if (ctx.output_mode == .raw) try ctx.writeStdout(text);
+    if (ctx.output_mode == .stream_events and ctx.bare and text.len > 0) {
+        const line = try std.fmt.allocPrint(ctx.alloc, "{f}\n", .{std.json.fmt(.{ .type = "text", .text = text }, .{})});
+        defer ctx.alloc.free(line);
+        try ctx.emitStreamEventLine(line);
+    }
     if (text.len == 0) return;
     ctx.raw_has_output = true;
     // Line breaks alone, such as a `\r\n` in a chunk of its own, add to the
@@ -5574,6 +5592,7 @@ const AskFlag = enum {
     prompt_permissions,
     timeout,
     no_save,
+    bare,
     no_color,
     @"resume",
     resume_id,
@@ -5638,6 +5657,10 @@ fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSou
             .timeout => opts.timeout_ms = parseTimeoutMs(value) orelse
                 return invalidAskValue(problem, match, value, null),
             .no_save => opts.no_save = true,
+            .bare => {
+                opts.bare = true;
+                opts.no_save = true;
+            },
             .no_color => opts.no_color = true,
             .@"resume" => {
                 const target = std.mem.trim(u8, value, " \t\r\n");

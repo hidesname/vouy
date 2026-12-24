@@ -2486,7 +2486,8 @@ fn copy_dir_recursive(from: &std::path::Path, to: &std::path::Path) -> std::io::
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
         let fname = entry.file_name();
-        if fname == ".git" {
+        // A link in a downloaded skill could bring in any file of this computer.
+        if fname == ".git" || entry.file_type()?.is_symlink() {
             continue;
         }
         let target = to.join(&fname);
@@ -2623,4 +2624,18 @@ fn reads_the_registry() {
 #[test]
 fn decodes_html_entities() {
     assert_eq!(decode_entities("AI &amp; LLMs &lt;pro&gt;"), "AI & LLMs <pro>");
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_downloaded_skill_brings_no_links() {
+    let dir = std::env::temp_dir().join(format!("vouy-skill-links-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("from")).unwrap();
+    std::fs::write(dir.join("secret"), "s").unwrap();
+    std::fs::write(dir.join("from/SKILL.md"), "x").unwrap();
+    std::os::unix::fs::symlink(dir.join("secret"), dir.join("from/notes.md")).unwrap();
+    copy_dir_recursive(&dir.join("from"), &dir.join("to")).unwrap();
+    assert!(dir.join("to/SKILL.md").is_file() && !dir.join("to/notes.md").exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }

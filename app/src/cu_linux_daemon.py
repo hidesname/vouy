@@ -636,6 +636,95 @@ class LinuxComputerUse:
 
         return {"ok": True, "app": active_app, "count": len(elements), "elements": elements}
 
+    def _front(self) -> dict:
+        """The window to work in: the active one, or the first one that is not Vouy."""
+        wins = self.list_windows()
+        mine = lambda w: "vouy" in str(w.get("app", "")).lower()
+        active = next((w for w in wins if w.get("active")), None)
+        if active and not mine(active):
+            return active
+        return next((w for w in wins if not mine(w)), active or {})
+
+    def _make_ready(self):
+        """Keys and clicks must land in that window, not in Vouy."""
+        active = next((w for w in self.list_windows() if w.get("active")), None)
+        if active and "vouy" in str(active.get("app", "")).lower():
+            to = self._front()
+            if to and to is not active and (to.get("title") or to.get("app")):
+                self.window_action(str(to.get("title") or to.get("app")), "focus")
+                time.sleep(0.12)
+
+    def scene(self) -> dict:
+        """The window in front with what can be used in it."""
+        win = self._front()
+        app_name, title = str(win.get("app") or ""), str(win.get("title") or "")
+        import pyatspi
+        kinds = {
+            "push button", "button", "toggle button", "radio button", "check box", "link", "menu item", "page tab",
+            "entry", "text", "password text", "combo box", "list item", "tree item", "table cell", "slider", "heading", "label",
+        }
+        frames = []
+        for app in pyatspi.Registry.getDesktop(0):
+            if app is None or "vouy" in (app.name or "").lower():
+                continue
+            for i in range(min(app.childCount, 20)):
+                try:
+                    frame = app.getChildAtIndex(i)
+                    on = frame.getState().contains(pyatspi.STATE_ACTIVE)
+                    score = 2 * int(bool(title) and (frame.name or "") == title) + int(on)
+                    frames.append((score, len(frames), frame, app.name or ""))
+                except Exception:
+                    continue
+        best = max(frames, key=lambda f: (f[0], -f[1]), default=None)
+        out, texts, end = [], 0, time.monotonic() + 0.45
+        queue = [best[2]] if best and best[0] > 0 else []
+        while queue and len(out) < 200 and time.monotonic() < end:
+            node = queue.pop(0)
+            try:
+                role, state = node.getRoleName(), node.getState()
+                if role in kinds and state.contains(pyatspi.STATE_SHOWING):
+                    box = node.queryComponent().getExtents(pyatspi.DESKTOP_COORDS)
+                    name = (node.name or node.description or "").strip()
+                    value = ""
+                    field = role in ("entry", "text")
+                    if field:
+                        try:
+                            text = node.queryText()
+                            value = text.getText(0, min(90, text.characterCount)).strip()
+                        except Exception:
+                            pass
+                    plain = role in ("heading", "label")
+                    texts += plain
+                    if box.width > 3 and box.height > 3 and (name or field or role == "password text") and not (plain and texts > 45):
+                        out.append({
+                            "role": "statictext" if plain else role, "name": name[:90], "value": value,
+                            "focused": state.contains(pyatspi.STATE_FOCUSED),
+                            "cx": round(box.x + box.width / 2), "cy": round(box.y + box.height / 2),
+                        })
+                queue.extend(c for c in (node.getChildAtIndex(i) for i in range(min(node.childCount, 80))) if c is not None)
+            except Exception:
+                continue
+        return {"ok": True, "app": app_name or (best[3] if best and best[0] > 0 else ""), "title": title, "elements": out}
+
+    def has_app(self, name: str) -> bool:
+        low = name.strip().lower()
+        if not low or "/" in low:
+            return False
+        if has_bin(low):
+            return True
+        dirs = os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":")
+        dirs += [os.path.expanduser("~/.local/share"), "/var/lib/flatpak/exports/share"]
+        for base in dirs:
+            try:
+                for entry in os.scandir(os.path.join(base, "applications")):
+                    if entry.name.endswith(".desktop"):
+                        with open(entry.path, encoding="utf-8", errors="ignore") as f:
+                            if any(line.strip().lower() == f"name={low}" for line in f.readlines()[:60]):
+                                return True
+            except OSError:
+                continue
+        return False
+
     # --- Fast Downscaled Screenshot ---
     def screenshot(self, max_width: int = 1280) -> dict:
         ts = int(time.time() * 1000)
@@ -1007,6 +1096,26 @@ class LinuxComputerUse:
         action = str(req.get("action") or req.get("op") or "").strip().lower()
         if action in ("inspect_state", "state", "desktop_state"):
             return self.inspect_state(max(0, min(120, int(req.get("max_items", 16)))))
+
+        if action == "scene":
+            try:
+                return self.scene()
+            except ImportError:
+                return {"ok": False, "error": "Install python3-pyatspi so Vouy can read the screen."}
+
+        if action == "has_app":
+            return {"ok": self.has_app(str(req.get("app") or ""))}
+
+        if action == "mouse":
+            if os.environ.get("WAYLAND_DISPLAY") is None and has_bin("xdotool"):
+                out = subprocess.run(["xdotool", "getmouselocation", "--shell"], capture_output=True, text=True, timeout=1).stdout
+                at = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+                if "X" in at and "Y" in at:
+                    return {"ok": True, "x": int(at["X"]), "y": int(at["Y"])}
+            return {"ok": False}
+
+        if action in ("click", "double_click", "right_click", "middle_click", "drag", "type", "key", "scroll"):
+            self._make_ready()
 
         if action in ("pill", "callout", "highlight", "point"):
             return {"ok": True, "shown": action}

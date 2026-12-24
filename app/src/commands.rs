@@ -123,8 +123,8 @@ pub static ALL: &[Command] = &[
     }),
     app("stop", "stop", Group::Task, "Stop what is running", "", |a, _, _, cx| a.cancel(cx)),
     // Ask Vouy to
-    ask("plan", "todo", "Write a plan first, then follow it", "<what to do>", "First create a clear, concise step-by-step plan (and track it with todo/attention if helpful), then execute each step cleanly and verify."),
-    ask("goal", "check-circle", "Keep working until the goal is met", "<goal>", "Work autonomously until the stated goal is completely achieved and verified. Diagnose and fix failures directly without unnecessary stops."),
+    ask("plan", "plan", "Write a plan first, then follow it", "<what to do>", "First create a clear, concise step-by-step plan (and track it with todo/attention if helpful), then execute each step cleanly and verify."),
+    ask("goal", "flag", "Keep working until the goal is met", "<goal>", "Work autonomously until the stated goal is completely achieved and verified. Diagnose and fix failures directly without unnecessary stops."),
     ask("forge", "engine", "Build it end to end, with tests", "<what to build>", "Full SDLC execution: architecture, implementation, tests, edge cases, and verified results."),
     ask("sites", "globe", "Build a website and preview it", "<the site>", "Design, build, live-preview in the built-in Browser Preview, verify visually with zero console errors, and prepare the site for publishing."),
     ask("subagents", "agent", "Split the work between several agents", "<what to do>", "Break the request into independent parts and hand each part to its own subagent, running them in parallel where they do not touch the same files. Give each one the context it needs. When all are done, check the results together and report once."),
@@ -132,7 +132,7 @@ pub static ALL: &[Command] = &[
     ask("fix", "tool", "Find the cause of a problem and fix it", "[problem]", "Reproduce the problem first, find its root cause, make the smallest fix that solves it, and prove it with a run or a test. With no problem named, use the latest error in this conversation, or else the project's failing build or tests."),
     ask("test", "flask", "Run the tests, or write missing ones", "[what to test]", "Find how this project runs its tests. With nothing named, run them and explain any failure. With something named, add focused tests for it, including the edge cases, and run them until they pass."),
     ask("explain", "book", "Explain code in plain words", "[file or idea]", "Explain what the message names, or this project if it names nothing. Start with the idea in two sentences, then how it works step by step, with links to the files. Use plain words. Do not edit files."),
-    ask("commit", "check", "Commit the changes with a clear message", "[note]", "Look at the uncommitted changes and recent commit messages. Leave out anything that looks like a secret or a leftover. Commit with a short message in the style of this repository. Do not push."),
+    ask("commit", "commit", "Commit the changes with a clear message", "[note]", "Look at the uncommitted changes and recent commit messages. Leave out anything that looks like a secret or a leftover. Commit with a short message in the style of this repository. Do not push."),
     ask("pr", "suggest-up", "Prepare a pull request", "[note]", "Check the branch against its base, write a short title and a description of what changed and how it was tested, and show both. Ask before pushing or opening the pull request."),
     ask("changelog", "list", "Write release notes from recent commits", "[since]", "Read the commits since the last release or tag, or since what the message names. Write release notes for the people who use this product: plain words, grouped, no internals. Follow the format of the existing changelog if there is one."),
     ask("standup", "chat", "Sum up what changed since yesterday", "", "Sum up the work in this project since yesterday from the commits and uncommitted changes: what is done, what is in progress, and what looks blocked. At most eight short lines. Do not edit files."),
@@ -176,7 +176,7 @@ pub static ALL: &[Command] = &[
         }
         a.send(format!("/attention {arg}"), cx);
     }),
-    app("memory", "mem-leaf", Group::Vouy, "See what Vouy remembers, or add to it", "[something to remember]", |a, arg, _, cx| {
+    app("memory", "memory", Group::Vouy, "See what Vouy remembers, or add to it", "[something to remember]", |a, arg, _, cx| {
         if arg.is_empty() {
             return a.open_right_tab(RightTab::Memory, cx);
         }
@@ -449,7 +449,12 @@ pub fn directives(text: &str) -> Vec<String> {
         });
     }
     // Marked, so a reopened task shows only what the person wrote.
-    out.into_iter().map(|d| format!("{NOTE_OPEN}{d}{NOTE_CLOSE}")).collect()
+    out.into_iter().map(|d| hidden_note(&d)).collect()
+}
+
+/// Words for the model that a reopened task does not show.
+pub fn hidden_note(text: &str) -> String {
+    format!("{NOTE_OPEN}{text}{NOTE_CLOSE}")
 }
 
 const NOTE_OPEN: &str = "<vouy-command>";

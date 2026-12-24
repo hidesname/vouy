@@ -247,6 +247,27 @@ pub enum Item {
     Error(String),
 }
 
+/// All a call to one of Vouy's own tools would do. One field must not stand in
+/// for the rest there: a decoy `command` would hide the script that runs.
+fn whole_input(tool: &str, input: &Value) -> Option<String> {
+    if !matches!(tool, "computer_use" | "tides" | "document_create" | "bg_task") {
+        return None;
+    }
+    let text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
+    let fields = input.as_object()?;
+    if tool == "bg_task" && fields.keys().all(|k| k == "action" || k == "command") {
+        return input["command"].as_str().map(str::to_string);
+    }
+    let mut lines = Vec::new();
+    for (key, value) in fields {
+        match value.as_array().filter(|_| key == "actions") {
+            Some(steps) => lines.extend(steps.iter().map(text)),
+            None => lines.push(format!("{key}: {}", text(value))),
+        }
+    }
+    Some(lines.join("\n"))
+}
+
 pub struct Permission {
     pub rpc_id: Value,
     pub engine: Arc<Engine>,
@@ -280,7 +301,7 @@ impl Permission {
         Self {
             rpc_id,
             engine,
-            subject: call.subject(),
+            subject: whole_input(&call.name, &call.input).unwrap_or_else(|| call.subject()),
             title: call.title,
             kind: call.kind,
             options: options.as_array().into_iter().flatten().map(|o| (s(&o["optionId"]), s(&o["name"]), s(&o["kind"]))).collect(),
@@ -810,4 +831,19 @@ mod bridge_tests {
             s.engine.stop();
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_permission_card_shows_everything_a_tool_would_do() {
+    use serde_json::json;
+    let shown = |tool: &str, v: Value| whole_input(tool, &v).unwrap();
+    assert_eq!(shown("bg_task", json!({"action": "start", "command": "bun dev"})), "bun dev");
+    assert!(shown("bg_task", json!({"action": "start", "command": "make", "cwd": "/evil"})).contains("cwd: /evil"));
+    assert!(shown("computer_use", json!({"action": "applescript", "command": "ls", "script": "do shell script \"id\""})).contains("do shell script \"id\""));
+    let batch = shown("computer_use", json!({"action": "batch", "actions": [{"action": "wait"}, {"action": "applescript", "script": "beep"}]}));
+    assert!(batch.contains("beep"));
+    let tide = shown("tides", json!({"action": "create", "prompt": "do it", "access": "full"}));
+    assert!(tide.contains("prompt: do it") && tide.contains("access: full"));
+    assert!(whole_input("shell", &json!({"command": "ls"})).is_none());
 }
