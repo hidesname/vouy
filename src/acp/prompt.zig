@@ -4120,9 +4120,13 @@ fn takeSteeringBoundary(
     // steering prompt that arrives after input closes joins the worker from
     // the connection reader, which must never wait on work that needs it.
     const drained = try server.takeSteering(ctx.state, arena, close_if_empty and kernel);
+    const mail: []worker_runtime.SteeringMessage = if (kernel or kind == .cancelled) &.{} else try takeSubagentMail(ctx, arena);
     // A steer's interrupt continues the turn even when the steer was
     // withdrawn meanwhile: the cut-off request goes out again.
-    if (drained.texts.len == 0) return if (kind == .cancelled) .{ .continue_turn = &.{} } else .none;
+    if (drained.texts.len == 0) {
+        if (mail.len > 0) return .{ .continue_turn = mail };
+        return if (kind == .cancelled) .{ .continue_turn = &.{} } else .none;
+    }
     try noteJournalPlacement(ctx, drained.input_ids);
     // A steer's interrupt that a later boundary beat is spent with its steer.
     if (kernel and kind != .cancelled) server.releaseSteeringInterrupt(ctx.state);
@@ -4132,12 +4136,50 @@ fn takeSteeringBoundary(
         try publishSteeringReplay(ctx, text, request_id, input_id);
     }
     // An ACP client's steering is the user's own.
-    const messages = try arena.alloc(worker_runtime.SteeringMessage, drained.texts.len);
-    for (drained.texts, messages, 0..) |text, *message, index| {
+    const messages = try arena.alloc(worker_runtime.SteeringMessage, drained.texts.len + mail.len);
+    for (drained.texts, messages[0..drained.texts.len], 0..) |text, *message, index| {
         const v2_input_id: ?u64 = if (index < drained.v2_input_ids.len) drained.v2_input_ids[index] else null;
         message.* = .{ .text = text, .input_id = v2_input_id };
     }
+    @memcpy(messages[drained.texts.len..], mail);
     return .{ .continue_turn = messages };
+}
+
+/// Takes the reports and questions subagents sent while this turn runs, so
+/// the parent reads them at its next step and not after its whole turn.
+fn takeSubagentMail(ctx: *AcpContext, arena: Allocator) ![]worker_runtime.SteeringMessage {
+    var messages: std.ArrayList(worker_runtime.SteeringMessage) = .empty;
+    while (ctx.state.worker.takeQueuedPrompt(std.heap.c_allocator)) |next| {
+        defer worker_runtime.freeQueuedPrompt(std.heap.c_allocator, next);
+        var answered = server.takeReportCall(ctx.state);
+        defer if (answered) |*call| call.deinit(std.heap.c_allocator);
+        announceReport(ctx, if (answered) |*call| call else null, next.prompt);
+        try messages.append(arena, .{ .text = try arena.dupe(u8, next.prompt), .author = next.author });
+    }
+    if (messages.items.len > 0) debug_trace.eventf("mailbox", "acp_joined_turn", .{}, "count={d}", .{messages.items.len});
+    return messages.items;
+}
+
+/// Shows a report under the call that started its work, and tells a hook
+/// client how the work ended.
+fn announceReport(ctx: *AcpContext, answered: ?*const server.ReportCall, text: []const u8) void {
+    const call = answered orelse return;
+    if (call.call_id.len == 0) return;
+    ctx.sendReportUpdate(call.call_id, text) catch |err| {
+        debug_trace.logf("acp", "report update not sent call_id={s} err={s}", .{ call.call_id, @errorName(err) });
+    };
+    const observer = ctx.observer orelse return;
+    const outcome = call.outcome orelse return;
+    observer.emit(.{ .delegation = .{
+        .call_id = call.call_id,
+        .child_id = call.child_id,
+        .work_id = call.work_id,
+        .phase = switch (outcome) {
+            .completed => .completed,
+            .cancelled => .cancelled,
+            .failed, .interrupted, .lost => .failed,
+        },
+    } });
 }
 
 /// The host closes steering when the user cancels the turn, and the
@@ -5478,22 +5520,7 @@ fn runReportTurns(
         var answered = server.takeReportCall(state);
         defer if (answered) |*call| call.deinit(std.heap.c_allocator);
         const call_id = if (answered) |call| call.call_id else "";
-        if (answered) |call| if (call.call_id.len > 0) {
-            ctx.sendReportUpdate(call.call_id, next.prompt) catch |err| {
-                debug_trace.logf("acp", "report update not sent call_id={s} err={s}", .{ call.call_id, @errorName(err) });
-            };
-            // A hook client learns how the work ended, as it learned it began.
-            if (ctx.observer) |observer| if (call.outcome) |outcome| observer.emit(.{ .delegation = .{
-                .call_id = call.call_id,
-                .child_id = call.child_id,
-                .work_id = call.work_id,
-                .phase = switch (outcome) {
-                    .completed => .completed,
-                    .cancelled => .cancelled,
-                    .failed, .interrupted, .lost => .failed,
-                },
-            } });
-        };
+        announceReport(ctx, if (answered) |*call| call else null, next.prompt);
         if (session.sink.keeps(.turns)) {
             session.session_write_mutex.lockUncancelable(io_mod.getIo());
             defer session.session_write_mutex.unlock(io_mod.getIo());

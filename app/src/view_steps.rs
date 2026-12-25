@@ -667,8 +667,7 @@ impl VouyApp {
         // A turn that ended leaves nothing running.
         let live = call.running() && s.running;
         let shot = f.shot.is_some() || detail.is_some_and(|d| d.image.is_some());
-        let live_stream = live && matches!(act, Act::Edit | Act::New | Act::Run);
-        let auto_open = shot || live_stream;
+        let auto_open = shot;
         let key = if auto_open { format!("shut-{}", call.id) } else { call.id.clone() };
         let open = self.open_tools.contains(&key) != auto_open;
         let has_body = match act {

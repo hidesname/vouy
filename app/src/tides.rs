@@ -542,6 +542,10 @@ fn execute(t: &Tide) {
     }
 }
 
+fn settle(id: &str) -> Result<Value, String> {
+    cli(&["finish", id, "--session", "", "--status", "failed"])
+}
+
 fn lock_file() -> Option<std::fs::File> {
     let dir = home().join(".vouy");
     let _ = std::fs::create_dir_all(&dir);
@@ -572,6 +576,9 @@ fn serve(with_app: bool, background: bool) -> i32 {
         return 0;
     };
     let first = parent();
+    for t in list().iter().filter(|t| t.running()) {
+        let _ = settle(&t.id);
+    }
     let mut ticks: u64 = 0;
     loop {
         if with_app && parent() != first {
@@ -583,6 +590,7 @@ fn serve(with_app: bool, background: bool) -> i32 {
                 let now = now_ms();
                 for t in v["tides"].as_array().into_iter().flatten().filter_map(Tide::parse) {
                     if breaker_should_skip(&t.id, now) {
+                        let _ = settle(&t.id);
                         continue;
                     }
                     std::thread::spawn(move || execute(&t));

@@ -1,5 +1,6 @@
 const std = @import("std");
 const fmt_rt = @import("../../core/shared/fmt_rt.zig");
+const domain = @import("../../core/subagent/domain.zig");
 const model_contract = @import("../../core/subagent/model_contract.zig");
 const refusal = @import("../../core/subagent/refusal.zig");
 const tool_provider = @import("../../core/subagent/tool_provider.zig");
@@ -165,7 +166,7 @@ fn parseRoot(arena: Allocator, value: std.json.Value, problem: *Problem) DecodeE
         problem.action = "message";
         try rejectOutsideAction(request, &message_fields, problem);
         return .{ .message = .{
-            .agent = try requiredString(request, "agent", problem),
+            .agent = try requiredAgent(arena, request, problem),
             .instructions = try optionalFilledString(request, "instructions", problem),
             .message = try requiredString(request, "message", problem),
             .report = try optionalFilledString(request, "report", problem),
@@ -189,12 +190,13 @@ fn parseRoot(arena: Allocator, value: std.json.Value, problem: *Problem) DecodeE
     if (std.mem.eql(u8, action, "status")) {
         problem.action = "status";
         try rejectOutsideAction(request, &status_fields, problem);
-        return .{ .status = .{ .agent = try optionalFilledString(request, "agent", problem) } };
+        const agent = try optionalFilledString(request, "agent", problem);
+        return .{ .status = .{ .agent = if (agent) |name| try agentSlug(arena, name) else null } };
     }
     if (std.mem.eql(u8, action, "stop")) {
         problem.action = "stop";
         try rejectOutsideAction(request, &stop_fields, problem);
-        return .{ .stop = .{ .agent = try requiredString(request, "agent", problem) } };
+        return .{ .stop = .{ .agent = try requiredAgent(arena, request, problem) } };
     }
     if (std.mem.eql(u8, action, "close")) {
         problem.action = "close";
@@ -212,22 +214,22 @@ fn parseRoot(arena: Allocator, value: std.json.Value, problem: *Problem) DecodeE
             const items = raw_agents.array.items;
             const names = try arena.alloc([]const u8, items.len);
             for (items, names) |item, *out| {
-                out.* = try stringValue(item);
+                out.* = try agentSlug(arena, try stringValue(item));
             }
             return .{ .close = .{ .agents = names } };
         }
-        return .{ .close = .{ .agent = try requiredString(request, "agent", problem) } };
+        return .{ .close = .{ .agent = try requiredAgent(arena, request, problem) } };
     }
     if (std.mem.eql(u8, action, "approve")) {
         problem.action = "approve";
         try rejectOutsideAction(request, &approve_fields, problem);
-        return .{ .approve = .{ .agent = try requiredString(request, "agent", problem) } };
+        return .{ .approve = .{ .agent = try requiredAgent(arena, request, problem) } };
     }
     if (std.mem.eql(u8, action, "deny")) {
         problem.action = "deny";
         try rejectOutsideAction(request, &deny_fields, problem);
         return .{ .deny = .{
-            .agent = try requiredString(request, "agent", problem),
+            .agent = try requiredAgent(arena, request, problem),
             .message = try optionalFilledString(request, "message", problem),
         } };
     }
@@ -250,6 +252,33 @@ fn requiredString(
     problem.field = key;
     const value = object.get(key) orelse return error.MissingField;
     return stringValue(value);
+}
+
+fn requiredAgent(arena: Allocator, object: std.json.ObjectMap, problem: *Problem) DecodeError![]const u8 {
+    return agentSlug(arena, try requiredString(object, "agent", problem));
+}
+
+/// Turns the title a model wrote, such as "Hero Section", into the name its
+/// subagent goes by, "hero-section". The app does the same in
+/// `view_subchat.rs`. A title with no Latin letter or digit gets a stable name
+/// from its bytes. A name of spaces or symbols stays as it is, and is refused.
+fn agentSlug(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
+    if (raw.len == 0 or domain.validAgentName(raw)) return raw;
+    var slug: std.ArrayList(u8) = .empty;
+    var foreign = false;
+    for (raw) |byte| {
+        if (byte >= 0x80) foreign = true;
+        if (std.ascii.isAlphanumeric(byte) or byte == '_') {
+            if (slug.items.len == 0 and byte == '_') continue;
+            try slug.append(arena, std.ascii.toLower(byte));
+        } else if (slug.items.len > 0 and slug.items[slug.items.len - 1] != '-') {
+            try slug.append(arena, '-');
+        }
+    }
+    const name = std.mem.trimEnd(u8, slug.items[0..@min(slug.items.len, domain.max_agent_name_bytes)], "-");
+    if (name.len > 0) return name;
+    if (!foreign) return raw;
+    return arena.print("agent-{x}", .{@as(u32, @truncate(std.hash.Fnv1a_64.hash(raw)))});
 }
 
 fn optionalString(
@@ -651,7 +680,7 @@ test "an empty agent on status or wait means no agent, and a required agent is s
     try withRequest("{\"action\":\"wait\",\"agent\":\"Not A Name\"}", .wait, checkNoAgent);
     // Where the agent is checked, a field of spaces is not empty and is refused.
     try expectDecodeFailure("{\"action\":\"status\",\"agent\":\"  \"}", "invalid_agent");
-    try expectDecodeFailure("{\"action\":\"status\",\"agent\":\"Not A Name\"}", "invalid_agent");
+    try expectRequestTag("{\"action\":\"status\",\"agent\":\"Not A Name\"}", .status);
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"  \",\"message\":\"next\"}", "invalid_agent");
     try expectDecodeFailure("{\"action\":\"stop\",\"agent\":\"  \"}", "invalid_agent");
     try expectDecodeFailure("{\"action\":\"close\",\"agent\":\"  \"}", "invalid_agent");
@@ -661,6 +690,26 @@ test "an empty agent on status or wait means no agent, and a required agent is s
     // A value that is not a string is still refused, as before.
     try expectDecodeFailure("{\"action\":\"status\",\"agent\":null}", "invalid_field_type");
     try expectDecodeFailure("{\"action\":\"wait\",\"agent\":7}", "invalid_field_type");
+}
+
+test "a title becomes the subagent's name" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const rows = [_][2][]const u8{
+        .{ "reviewer", "reviewer" },
+        .{ "Hero Section", "hero-section" },
+        .{ "  Checkout / API (v2) ", "checkout-api-v2" },
+        .{ "Parent", "parent" },
+        .{ "--", "--" },
+        .{ " ", " " },
+    };
+    for (rows) |row| try std.testing.expectEqualStrings(row[1], try agentSlug(arena, row[0]));
+    const long: [90]u8 = @splat('A');
+    try std.testing.expectEqual(domain.max_agent_name_bytes, (try agentSlug(arena, &long)).len);
+    const foreign = try agentSlug(arena, "审查");
+    try std.testing.expect(domain.validAgentName(foreign));
+    try std.testing.expectEqualStrings(foreign, try agentSlug(arena, "审查"));
 }
 
 const optional_message_fields = [_][]const u8{ "instructions", "report", "model", "effort", "profile" };
@@ -785,9 +834,9 @@ test "every call the decoder refuses tells the model what is wrong and what to d
         .{ .args = "{\"action\":\"stop\"}", .code = "missing_field" },
         .{ .args = "{\"action\":\"wait\",\"task\":\"x\"}", .code = "unknown_field" },
         .{ .args = "{\"action\":\"fly\"}", .code = "invalid_enum" },
-        .{ .args = "{\"action\":\"message\",\"agent\":\"Bad Name\",\"message\":\"do it\"}", .code = "invalid_agent" },
-        .{ .args = "{\"action\":\"status\",\"agent\":\"Bad Name\"}", .code = "invalid_agent" },
-        .{ .args = "{\"action\":\"stop\",\"agent\":\"Ghost\"}", .code = "invalid_agent" },
+        .{ .args = "{\"action\":\"message\",\"agent\":\"!!\",\"message\":\"do it\"}", .code = "invalid_agent" },
+        .{ .args = "{\"action\":\"status\",\"agent\":\"!!\"}", .code = "invalid_agent" },
+        .{ .args = "{\"action\":\"stop\",\"agent\":\"?\"}", .code = "invalid_agent" },
         .{ .args = "{\"action\":\"stop\",\"agent\":\"parent\"}", .code = "invalid_agent" },
         .{ .args = "{\"action\":\"close\",\"agent\":\"parent\"}", .code = "invalid_agent" },
         .{ .args = "{\"action\":\"close\",\"agent\":\"a\",\"agents\":[\"b\"]}", .code = "conflicting_fields" },
@@ -852,7 +901,7 @@ test "decode accepts batch close, folds duplicates, and refuses invalid agents s
     try expectDecodeFailure("{\"action\":\"close\",\"agents\":[]}", "invalid_agent");
     try expectDecodeFailure("{\"action\":\"close\",\"agents\":\"alpha\"}", "invalid_field_type");
     try expectDecodeFailure("{\"action\":\"close\",\"agents\":[\"alpha\",7]}", "invalid_field_type");
-    try expectDecodeFailure("{\"action\":\"close\",\"agents\":[\"alpha\",\"Bad Name\"]}", "invalid_agent");
+    try expectDecodeFailure("{\"action\":\"close\",\"agents\":[\"alpha\",\"!!\"]}", "invalid_agent");
     try expectDecodeFailure("{\"action\":\"close\",\"agents\":[\"parent\"]}", "invalid_agent");
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"alpha\",\"message\":\"hi\",\"agents\":[\"beta\"]}", "unknown_field");
     try expectDecodeFailure("{\"action\":\"wait\",\"agents\":[\"beta\"]}", "unknown_field");

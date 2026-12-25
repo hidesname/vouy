@@ -229,9 +229,12 @@ impl VouyApp {
                                     cx.notify();
                                 }))
                             }))
-                            .child(div().id("more-ideas").self_start().px(px(12.)).py(px(6.)).rounded(px(10.)).cursor_pointer().text_size(px(13.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.soft)
+                            .child(div().flex().flex_wrap().gap(px(2.)).child(div().id("more-ideas").px(px(12.)).py(px(6.)).rounded(px(10.)).cursor_pointer().text_size(px(13.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.soft)
                                 .hover(|s| s.bg(t.hover).text_color(t.text)).child(tr("More ideas"))
-                                .on_click(cx.listener(move |app,_,_,cx|{app.idea_offset=app.idea_offset.wrapping_add(3);cx.notify();}))))
+                                .on_click(cx.listener(move |app,_,_,cx|{app.idea_offset=app.idea_offset.wrapping_add(3);cx.notify();})))
+                                .when(crate::extras::on(crate::extras::TODAY), |d| d.child(div().id("home-today").px(px(12.)).py(px(6.)).rounded(px(10.)).cursor_pointer().text_size(px(13.5)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.soft)
+                                    .hover(|s| s.bg(t.hover).text_color(t.text)).child(tr("What you did today"))
+                                    .on_click(cx.listener(|app,_,window,cx| app.run_extra(crate::extras::TODAY, window, cx)))))))
                     })
             }))
     }

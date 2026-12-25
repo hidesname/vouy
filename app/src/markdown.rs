@@ -187,6 +187,16 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn push_image_link(&mut self, url: String, alt: &str) {
+        let label = if alt.trim().is_empty() { short_url(&url) } else { alt.trim().to_string() };
+        let outer = self.link_url.clone();
+        self.link_url.get_or_insert(url);
+        self.style.push(Style { link: true, ..self.cur() });
+        self.push_text(&label, false);
+        self.style.pop();
+        self.link_url = outer;
+    }
+
     fn push_plain(&mut self, s: &str) {
         if self.cur().link || !s.contains("http") {
             self.push_text(s, false);
@@ -516,6 +526,10 @@ fn render_inner(src: &str, t: &Theme, size: f32, media_root: Option<&std::path::
                 }
                 TagEnd::Image => {
                     if let Some((url, alt)) = b.image.take() {
+                        if b.cell.is_some() {
+                            b.push_image_link(url, &alt);
+                            continue;
+                        }
                         b.flush();
                         let item = b.media(&url, &alt, true).unwrap_or_else(|| image_block(&url, &alt, t));
                         b.stack.last_mut().unwrap().1.push(item);
@@ -1035,7 +1049,7 @@ fn image_block(url: &str, alt: &str, t: &Theme) -> AnyElement {
             .overflow_hidden()
             .cursor_pointer()
             .on_click(move |_, _, cx| open_link(open.clone(), cx))
-            .child(gpui::img(path.to_path_buf()).max_w(px(300.)).max_h(px(220.)))
+            .child(gpui::img(crate::pictures::file(path, 300., 220., crate::pictures::Fit::Contain)).max_w(px(300.)).max_h(px(220.)))
             .into_any_element();
     }
     link_chip(url, Some(alt), t)

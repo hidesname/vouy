@@ -131,6 +131,26 @@ fn bundle() -> Option<PathBuf> {
     (app.extension().is_some_and(|e| e == "app")).then(|| app.to_path_buf())
 }
 
+const MAC_SCRIPT: &str = r#"
+pid="$1"; target="$2"; fresh="$3"; log="$4"
+exec >>"$log" 2>&1
+echo "=== $(date -u +%Y-%m-%dT%H:%M:%SZ) macOS update pid=$pid target=$target ==="
+i=0
+while kill -0 "$pid" 2>/dev/null && [ $i -lt 150 ]; do sleep 0.2; i=$((i+1)); done
+rm -rf "$target.old" 2>/dev/null || true
+moved=0
+mv "$target" "$target.old" && moved=1
+if ditto "$fresh" "$target" || ditto "$fresh" "$target"; then
+    [ $moved = 1 ] && rm -rf "$target.old" 2>/dev/null
+    xattr -cr "$target" 2>/dev/null || true
+else
+    echo "Update failed, keeping the installed version"
+    if [ $moved = 1 ]; then rm -rf "$target"; mv "$target.old" "$target"; fi
+fi
+echo "Relaunching $target"
+open -n "$target"
+"#;
+
 pub fn install(r: &Release) -> Result<(), String> {
     let file = download(r)?;
     let pid = std::process::id().to_string();
@@ -146,25 +166,8 @@ pub fn install(r: &Release) -> Result<(), String> {
                 return Err("Could not unpack the update".into());
             }
             let log = crate::config::dir().join("update.log");
-            let script = r#"
-pid="$1"; target="$2"; fresh="$3"; log="$4"
-exec >>"$log" 2>&1
-echo "=== $(date -u +%Y-%m-%dT%H:%M:%SZ) macOS update pid=$pid target=$target ==="
-i=0
-while kill -0 "$pid" 2>/dev/null && [ $i -lt 150 ]; do sleep 0.2; i=$((i+1)); done
-rm -rf "$target.old" 2>/dev/null || true
-if mv "$target" "$target.old" && ditto "$fresh" "$target"; then
-    rm -rf "$target.old" 2>/dev/null || true
-else
-    echo "Direct replace failed; trying rsync/ditto fallback"
-    ditto "$fresh" "$target" || { echo "Update failed"; exit 1; }
-fi
-xattr -cr "$target" 2>/dev/null || true
-echo "Relaunching $target"
-open -n "$target"
-"#;
             Command::new("sh")
-                .args(["-c", script, "sh", &pid])
+                .args(["-c", MAC_SCRIPT, "sh", &pid])
                 .arg(&target)
                 .arg(&fresh)
                 .arg(&log)
@@ -334,6 +337,36 @@ mod tests {
         // curl itself refuses, before it connects.
         let out = Command::new("curl").args(secure("https://vo.uy/x")).args(["-fsS", "--max-time", "5", "http://127.0.0.1:9/"]).output().unwrap();
         assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_mac_update_opens_the_old_app_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("vouy-mac-update-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (bin, target, fresh) = (dir.join("bin"), dir.join("Vouy.app"), dir.join("fresh/Vouy.app"));
+        for d in [&bin, &target, &fresh] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let tool = |name: &str, body: &str| {
+            std::fs::write(bin.join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let opened = dir.join("opened");
+        tool("open", &format!("echo \"$2\" > '{}'", opened.display()));
+        tool("xattr", "exit 0");
+        std::fs::write(fresh.join("v"), "new").unwrap();
+        let run = |ditto: &str| {
+            tool("ditto", ditto);
+            std::fs::write(target.join("v"), "old").unwrap();
+            let _ = std::fs::remove_file(&opened);
+            Command::new("sh").args(["-c", MAC_SCRIPT, "sh", "99999999"]).arg(&target).arg(&fresh).arg(dir.join("log")).env("PATH", format!("{}:/usr/bin:/bin", bin.display())).status().unwrap();
+            (std::fs::read_to_string(target.join("v")).unwrap_or_default(), opened.is_file(), dir.join("Vouy.app.old").exists())
+        };
+        assert_eq!(run("mkdir -p \"$2\"; exit 1"), ("old".into(), true, false));
+        assert_eq!(run("cp -R \"$1\" \"$2\""), ("new".into(), true, false));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

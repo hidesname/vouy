@@ -3,7 +3,7 @@
 use std::path::Path;
 
 const MANAGED_VERSION_FILE: &str = ".vouy-managed-version";
-pub const PACK_VERSION: &str = "1.2.2";
+pub const PACK_VERSION: &str = "1.3.0";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BundledSkill {
@@ -75,7 +75,7 @@ static CATALOG: &[BundledSkill] = &[
     BundledSkill {
         slug: "vouy-design-motion",
         name: "vouy-design-motion",
-        description: "Low-token flagship design, motion physics, OKLCH gradients, hairlines, typography, custom SVG icons, and anti-AI-slop rules for Vouy.",
+        description: "Vouy's design standard: choose a direction, build it without generic AI habits, and check it on desktop and phone.",
         category: "Design",
         version: PACK_VERSION,
         content: SKILL_DESIGN_MOTION,
@@ -338,58 +338,69 @@ Use this skill for complex architecture, stubborn bugs, performance regressions,
 
 const SKILL_DESIGN_MOTION: &str = r#"---
 name: vouy-design-motion
-description: Anti-slop editorial design, flat monochrome depth, borderless spatial layouts, real media, crisp typography, and Memorables-grade motion.
-version: 1.2.0
+description: Vouy's design standard for sites, apps and components. Use for any new or changed UI, to choose a direction, build it without generic AI habits, and check it on desktop and phone.
+version: 1.3.0
 ---
 
-# Vouy Design & Motion (Zero-Slop Core)
+# Design without slop
 
-Inspired by `memorabl.es`, Rauno Freiberg, Paco Coursey, Emil Kowalski, `pbakaus/impeccable`, and `mocasus/unprompted`.
+Slop is a choice made by reflex. If it could be pasted into an unrelated product unchanged, it is wrong here.
 
-## 0. Ask + Show Visual Previews First
-Before building a full site or app from a short prompt, **never guess one default layout** *(unless the user asks to make it quick — then skip questions and build immediately)*:
-1. Pull 2–3 real visual directions using `reference_search` and `font_pair_search` (and show preview images/swatches when possible).
-2. Ask short, concrete multiple-choice questions: mood/intensity (vivid, surreal collage, tactile physical, shader, or quiet archival), light vs. dark vs. chromatic, font pairing, and motion energy.
-3. Only build after locking the direction — then keep edits strictly consistent with the chosen tokens.
+## 1. Know what is there
+- Run `design_tokens`. If the project has a style or a DESIGN.md, that style wins over everything below.
+- Name four things before any code: who uses it, the one thing they came to do, the main action, and one visual idea that could only belong to this product.
+- The user's words beat this file. Ask only when two directions are truly open. Otherwise choose, say so in one line, and build.
 
-## 1. Hard Bans (Instant AI-Slop Tells)
-- **NO** inner shadows (`box-shadow: ... inset`), card drop shadows, or bevel catchlights.
-- **NO** containers inside containers, border soup (`1px` boxes wrapping cards, images, search bars, or nested panels), or pill-button clusters.
-- **NO** outlined button boxes everywhere — default to clean typographic / ghost buttons.
-- **NO** gradient-highlighted headline words (`background-clip: text` / italic colored accent words).
-- **NO** decorative background gradients, glowing blur orbs, or glassmorphism clutter.
-- **NO** SaaS hero formula (headline + italic accent + subcopy + 2 pill buttons + floating fake SVG wireframe).
-- **NO** thin/light wide-tracked uppercase text (`letter-spacing >= 0.12em`) or eyebrow kickers above headings.
-- **NO** indicator/status dots (`rounded-full` tiny circles next to labels, headings, pills, or buttons).
-- **NO** Lucide, spark/bolt/brain/chip/wand icons, pulsing dots, or AI clichés (`delve`, `tapestry`, `seamless`, `elevate`, `leverage`, `"Get Started"`).
+## 2. Read what fits
+Search `design_library`, then read one or two skills, never ten:
+- A site or landing page: `anthropics/frontend-design`, `mengto/build-awwwards-quality-sites`
+- An app, dashboard or settings: `dammyjay93/interface-design`
+- Type, colour, layout: `better-typography`, `better-colors`, `better-layout`
+- Motion and gestures: `better-motion`, `emil-design-eng`, `gestures`
+- Forms, dialogs, empty and error states: `forms`, `overlays`, `states`, `stress`
+- Charts: `flornkm/charts`. Words: `better-writing`, `no-ai-slop`
+- An existing UI that feels off: `better-interface`, `audit-ai-design-slop`
 
-## 2. Surfaces, Space & Color
-- **Match the brand's energy — do NOT force minimal monochrome everywhere:** Wild, vivid, surreal collage (classical art + bright sky + crisp UI overlays), tactile physical metaphors (speckled punched notebook paper over warm butter/coral/cyan mesh), ribbed-glass light refraction / liquid-chrome 3D shaders, or calm archival print. Separate elements with **space, scale, and art direction**, never generic boxed cards.
-- Let real photography, surreal collage art, video, 3D, shaders, or bold typography carry color at full saturation (`opacity: 1`, zero dimmers).
+## 3. Colour and surface
+- One background, one text colour, one or two surface steps. Let pictures and content bring the colour.
+- One accent with one job, at most about three times on a screen.
+- Text hierarchy from one colour at about 100, 65 and 50 percent, each at least 4.5:1 on its real surface.
+- Separate by space first, then lightness, then a hairline. A shadow only for what floats.
 
-## 3. Typography & Rhythm
-- Set oversized, confident display type (`clamp(...)`, tight `-0.03em` to `-0.05em` tracking, crisp leading `0.92–1.05`).
-- Pair **distinctive, less-used foundry fonts** (Fontshare / Uncut.wtf / Velvetyne / itch.io indie type: `Panchang`, `Zodiak`, `Melodrama`, `Tanker`, `Unbounded`, `Big Shoulders Display`, `Archivo`, `Switzer`) instead of default AI choices.
-- Pull unique visual textures, sprites, and 3D packs from `itch.io`, Paper Shaders, Unicorn Studio, and Awwwards Site of the Year references when a project calls for high energy.
-- Ban `Inter`, `DM Sans`, `Space Grotesk`, `Roboto`, `Poppins`. Always use `tabular-nums`, `text-wrap: balance`, and `font-display: swap`.
-- Vary pacing like a print magazine: switch between quiet void + single statement, dense edge-to-edge media wall, and full-bleed showcase.
+## 4. Type
+- One family with two or three weights. A second only for a real second role. Never the default pick.
+- Few, clear steps, each at least 1.3 times the last, such as 54, 36, 16, 14.
+- Tracking 0 up to 17px, -0.02em near 28px, -0.03em from 36px. Line height 1.1, 1.2, then 1.5 for reading.
+- Balance headings. Keep reading text under 65 characters a line.
 
-## 4. Spatial Motion (Memorables Craft)
-- GPU-safe `transform`, `opacity`, and `clip-path` only; honor `prefers-reduced-motion`.
-- **Lag Columns:** Asymmetric opposing vertical scroll velocity (`translate3d`).
-- **Strata / Difference Overlay:** Huge crisp type locked at `mix-blend-mode: difference` gliding over full-color floating frames.
-- **Cover Flow / Orbit:** Single `perspective(1200px)` carousel rotating borderless media smoothly with momentum decay (`v *= 0.92`).
-- **Weight Wave:** Smooth variable font weight wave driven by pointer X proximity or scroll.
-- Primary settle curve: `cubic-bezier(0.22, 1, 0.36, 1)`. Ban `transition: all`, `ease-in`, and `scale(0)` pops.
+## 5. Layout
+- Tight inside a group (6 to 24), far between groups (80 to 200). That jump does the work of boxes.
+- Show the real product or content in the first screen.
+- Change the shape of sections. Not three equal cards, and not the same row again.
+- Pictures keep their own ratio, undimmed. Reserve their space so nothing jumps.
+- One corner size per role. An inner corner is the outer one minus the padding.
 
-## 5. Universal Across Apps & Frameworks
-Apply these exact rules everywhere — **zero framework excuses**:
-- **Web (HTML/CSS, Next.js, React, Vue, Svelte, Astro, Tailwind):** CSS variables, `transform`/`opacity`/`clip-path` motion, `<MotionConfig reducedMotion="user">`, semantic landmarks.
-- **Desktop (Rust/GPUI, Tauri, Electron, AppKit):** Neutral flat luminance steps, zero card/input borders or shadows, native crisp typography, instant `<180ms` state transitions.
-- **Mobile (SwiftUI, Jetpack Compose, Flutter, React Native):** Safe-area respect, spring detents, generous touch targets (`>=44pt`), flat tonal surfaces, zero nested bordered cards.
+## 6. Motion
+- It explains a change or it goes. 150 to 250 ms for hover and menus, up to 300 ms for panels, and out faster than in.
+- Move only transform and opacity, with a strong ease-out such as `cubic-bezier(.19,1,.22,1)`.
+- Content is visible before any script runs. Honour `prefers-reduced-motion`.
+- On hover change one thing. Never lift, grow and glow together.
 
-## 6. Logo-Swap Test
-If you could swap the brand name and nobody would notice it belongs to a different product, throw away the layout and commit to a sharper visual archetype.
+## 7. Words
+- Headline up to 10 words, buttons two or three that name the action, sentence case, no em dashes.
+- No invented customers, numbers, quotes or logos. If proof is missing, leave the section out.
+
+## 8. Do not reach for
+Gradient headlines, purple to blue, glow blobs, glass everywhere, small capitals labels above headings, status dots, icon tiles in a grid, boxes in boxes, numbered feature rows, sparkle and rocket icons, emoji as icons, thin grey text.
+
+## 9. Finish every state
+Hover, focus, pressed, disabled, loading, empty, error, long text, no pictures, 360 px wide, keyboard only. Real labels on inputs, a landmark for each region, one `<h1>`.
+
+## 10. Look before you say done
+1. `slop_check` on what you changed. Fix it, or keep a hit on purpose.
+2. `preview_audit` on the running page. Look at both pictures, not only the numbers: what is seen first, what overlaps, what is empty, what is cut.
+3. Fix the three worst things and look again.
+4. Take one thing away.
 "#;
 
 const SKILL_MOTION_LAB: &str = r#"---

@@ -3,11 +3,16 @@
 //! To remove one for good, delete its file and its line in `ALL`, and the
 //! compiler points at the few places that call it.
 
+pub mod blanks;
 pub mod export;
 pub mod find;
+pub mod messages;
 pub mod palette;
 pub mod prompts;
 pub mod retry;
+pub mod search_all;
+pub mod today;
+pub mod waiting;
 
 use std::time::Duration;
 
@@ -18,7 +23,7 @@ use crate::i18n::tr;
 use crate::theme::Theme;
 use crate::ui::{button, menu_item, toggle};
 
-actions!(vouy_extras, [CommandPalette, FindInTask, SavedPrompts]);
+actions!(vouy_extras, [CommandPalette, FindInTask, SavedPrompts, SearchAll, GoToMessage, ShowToday, ShowWaiting]);
 
 pub struct Extra {
     pub key: &'static str,
@@ -32,13 +37,21 @@ pub const FIND: &str = "find";
 pub const PROMPTS: &str = "prompts";
 pub const RETRY: &str = "retry";
 pub const EXPORT: &str = "export";
+pub const SEARCH: &str = "search";
+pub const MESSAGES: &str = "messages";
+pub const TODAY: &str = "today";
+pub const WAITING: &str = "waiting";
 
-pub const ALL: [Extra; 5] = [
+pub const ALL: [Extra; 9] = [
     Extra { key: PALETTE, title: "Command palette", sub: "Jump to any task, action or setting by typing its name", shortcut: Some(("⇧⌘P", "Ctrl+Shift+P")) },
     Extra { key: FIND, title: "Find in conversation", sub: "Search the open task and step through the matches", shortcut: Some(("⌘F", "Ctrl+F")) },
-    Extra { key: PROMPTS, title: "Saved prompts", sub: "Keep messages you send often and insert them again", shortcut: Some(("⇧⌘S", "Ctrl+Shift+S")) },
+    Extra { key: PROMPTS, title: "Saved prompts", sub: "Keep messages you send often and insert them again. Write {{name}} for a part to fill in each time", shortcut: Some(("⇧⌘S", "Ctrl+Shift+S")) },
     Extra { key: RETRY, title: "Try again with another model", sub: "Send your last message to a different model, in the same task", shortcut: None },
     Extra { key: EXPORT, title: "Export to Markdown", sub: "Save a task as a file you can share. Command output is left out", shortcut: None },
+    Extra { key: SEARCH, title: "Search in all tasks", sub: "Find what was said in any task and go right to it", shortcut: Some(("⇧⌘F", "Ctrl+Shift+F")) },
+    Extra { key: MESSAGES, title: "Go to a message", sub: "List what you asked in the open task and jump back to it", shortcut: Some(("⇧⌘G", "Ctrl+Shift+G")) },
+    Extra { key: TODAY, title: "What you did today", sub: "See the day's tasks and changed files, and copy them for a report", shortcut: Some(("⇧⌘Y", "Ctrl+Shift+Y")) },
+    Extra { key: WAITING, title: "Waiting messages", sub: "Reorder, change or remove messages you sent while Vouy was working", shortcut: Some(("⇧⌘M", "Ctrl+Shift+M")) },
 ];
 
 pub fn on(key: &str) -> bool {
@@ -59,12 +72,19 @@ pub fn bind_keys(cx: &mut gpui::App) {
         KeyBinding::new(key!("shift-p"), CommandPalette, None),
         KeyBinding::new(key!("f"), FindInTask, None),
         KeyBinding::new(key!("shift-s"), SavedPrompts, None),
+        KeyBinding::new(key!("shift-f"), SearchAll, None),
+        KeyBinding::new(key!("shift-g"), GoToMessage, None),
+        KeyBinding::new(key!("shift-y"), ShowToday, None),
+        KeyBinding::new(key!("shift-m"), ShowWaiting, None),
     ]);
 }
 
 pub struct Extras {
     pub(crate) palette: palette::Palette,
     pub(crate) find: find::Find,
+    pub(crate) found: search_all::Found,
+    pub(crate) day: today::Day,
+    form: Option<blanks::Form>,
     notice: Option<String>,
     /// The answer to a `$` command, above the message box.
     pub(crate) quick: Option<crate::commands::Quick>,
@@ -76,17 +96,17 @@ impl Extras {
         let (palette, mut subs) = palette::Palette::new(cx);
         let (find, more) = find::Find::new(cx);
         subs.extend(more);
-        (Self { palette, find, notice: None, quick: None, menu_scroll: Default::default() }, subs)
+        (Self { palette, find, found: Default::default(), day: Default::default(), form: None, notice: None, quick: None, menu_scroll: Default::default() }, subs)
     }
 
     /// Whether the palette covers the window, so nothing native draws over it.
     pub fn covers(&self) -> bool {
-        self.palette.open.is_some()
+        self.palette.open.is_some() || self.form.is_some()
     }
 
     /// Whether a field that has since closed still holds the keyboard.
     pub fn had_focus(&self, window: &Window, cx: &gpui::App) -> bool {
-        self.palette.focused(window, cx) || self.find.input.focus_handle(cx).is_focused(window)
+        self.palette.focused(window, cx) || self.form.as_ref().is_some_and(|f| f.focused(window, cx)) || self.find.input.focus_handle(cx).is_focused(window)
     }
 
     /// Whether one of these fields has the keyboard.
@@ -128,6 +148,16 @@ impl VouyApp {
                 this.open_find(window, cx);
             }
         }))
+        .on_action(cx.listener(|this, _: &SearchAll, window, cx| this.run_if_on(SEARCH, window, cx)))
+        .on_action(cx.listener(|this, _: &GoToMessage, window, cx| this.run_if_on(MESSAGES, window, cx)))
+        .on_action(cx.listener(|this, _: &ShowToday, window, cx| this.run_if_on(TODAY, window, cx)))
+        .on_action(cx.listener(|this, _: &ShowWaiting, window, cx| this.run_if_on(WAITING, window, cx)))
+    }
+
+    fn run_if_on(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if on(key) {
+            self.run_extra(key, window, cx);
+        }
     }
 
     /// The "more" button in a task's top bar.
@@ -135,7 +165,7 @@ impl VouyApp {
         let t = *Theme::get(cx);
         let open = self.menu.as_deref() == Some("extras");
         let mut items: Vec<AnyElement> = vec![];
-        for e in ALL.iter().filter(|e| e.key != PALETTE && on(e.key)) {
+        for e in ALL.iter().filter(|e| !matches!(e.key, PALETTE | SEARCH | TODAY) && on(e.key)) {
             let key = e.key;
             items.push(
                 menu_item(SharedString::from(format!("ex-{key}")), tr(e.title), false, cx)
@@ -184,6 +214,12 @@ impl VouyApp {
             PROMPTS => self.toggle_palette(palette::Mode::Prompts, window, cx),
             RETRY => self.toggle_palette(palette::Mode::Models, window, cx),
             EXPORT => self.export_task(cx),
+            SEARCH => self.search_all("", window, cx),
+            TODAY => self.open_today(window, cx),
+            MESSAGES | WAITING if self.is_empty_thread() => self.extras_notice(tr("Open a task first."), cx),
+            MESSAGES if self.settings_open || self.attention_open || self.tides.open || self.crew.open || self.glide.open => {}
+            MESSAGES => self.toggle_palette(palette::Mode::Messages, window, cx),
+            WAITING => self.toggle_palette(palette::Mode::Waiting, window, cx),
             _ => {}
         }
     }
@@ -193,6 +229,7 @@ impl VouyApp {
         let t = *Theme::get(cx);
         let mut out = vec![];
         out.extend(self.render_palette(cx));
+        out.extend(self.render_form(cx));
         if let Some(text) = &self.extras.notice {
             out.push(
                 div()

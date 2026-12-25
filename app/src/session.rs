@@ -767,18 +767,22 @@ pub fn saved_turns(sid: &str) -> Value {
 }
 
 pub fn recover_text(id: &str) -> Vec<Item> {
-    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'-'|b'_')) {
         return Vec::new();
     }
     let path = crate::config::dir().join("sessions/v2").join(id).join("log.jsonl");
+    recover_from(&path, 2 * 1024 * 1024)
+}
+
+fn recover_from(path: &std::path::Path, limit: u64) -> Vec<Item> {
+    use std::io::{Read, Seek, SeekFrom};
     let Ok(mut file) = std::fs::File::open(path) else { return Vec::new() };
-    const LIMIT: u64 = 2 * 1024 * 1024;
-    let start = file.metadata().map(|m| m.len().saturating_sub(LIMIT)).unwrap_or(0);
-    if file.seek(SeekFrom::Start(start)).is_err() { return Vec::new(); }
+    let start = file.metadata().map(|m| m.len().saturating_sub(limit)).unwrap_or(0);
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(start)).is_err() || file.take(limit).read_to_end(&mut bytes).is_err() { return Vec::new(); }
     let mut items = std::collections::VecDeque::new();
-    for line in BufReader::new(file.take(LIMIT)).lines().map_while(Result::ok) {
-        let Ok(record) = serde_json::from_str::<Value>(&line) else { continue };
+    for line in bytes.split(|b| *b == b'\n') {
+        let Ok(record) = serde_json::from_slice::<Value>(line) else { continue };
         let Some(text) = record["data"]["text"].as_str() else { continue };
         let item = match record["type"].as_str() {
             Some("user") => Item::User { text: crate::threads::visible_prompt(text).to_string(), mid: None },
@@ -789,6 +793,27 @@ pub fn recover_text(id: &str) -> Vec<Item> {
         items.push_back(item);
     }
     items.into()
+}
+
+#[cfg(test)]
+mod recover_tests {
+    use super::*;
+
+    #[test]
+    fn a_long_chat_cut_inside_a_letter_still_comes_back() {
+        let path = std::env::temp_dir().join(format!("vouy-recover-{}.jsonl", std::process::id()));
+        let line = |text: &str| format!("{}\n", serde_json::json!({"type": "user", "data": {"text": text}}));
+        let last = line("last");
+        std::fs::write(&path, format!("{}{last}", line("ééé"))).unwrap();
+        let tail = "é\"}}\n".len() + last.len();
+        let texts = |limit: usize| recover_from(&path, limit as u64).into_iter().filter_map(|i| match i {
+            Item::User { text, .. } => Some(text),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(texts(tail - 1), ["last"]);
+        assert_eq!(texts(1 << 20), ["ééé", "last"]);
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 #[cfg(all(test, unix))]

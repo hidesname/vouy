@@ -370,15 +370,14 @@ mod windows_runtime {
 }
 
 pub fn hide_overlay() {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let _ = crate::desktop::call(json!({}), "hide_overlay");
     #[cfg(target_os = "linux")]
     linux_runtime::hide_overlay();
     #[cfg(target_os = "windows")]
     windows_runtime::hide_overlay();
     #[cfg(target_os = "macos")]
-    {
-        crate::preview::glide_clear_annotations();
-        crate::preview::glide_hud_hide();
-    }
+    crate::preview::glide_clear_annotations();
 }
 
 pub fn shutdown() {
@@ -628,7 +627,8 @@ fn run_windows_single(action: &str, input: &Value) -> Value {
         obj.insert("action".into(), json!(action));
         obj.insert("label".into(), json!(doing(action, input)));
     }
-    match windows_runtime::call_daemon(&req) {
+    let answer = if action == "screenshot" { without_overlay(|| windows_runtime::call_daemon(&req)) } else { windows_runtime::call_daemon(&req) };
+    match answer {
         Ok(res) => res,
         Err(e) => json!({"ok": false, "error": e}),
     }
@@ -657,7 +657,7 @@ fn run_macos_single(action: &str, input: &Value) -> Value {
         }
         "pill" => {
             let text = input["text"].as_str().unwrap_or("Vouy is working...");
-            crate::preview::glide_hud_show(text, "working");
+            crate::preview::glide_exec_action(&json!({"op": "activity", "label": brief(text)}).to_string());
             json!({"ok": true, "shown": "pill"})
         }
         "callout" | "highlight" | "point" => {
@@ -729,52 +729,6 @@ end tell"#;
                 Err(e) => json!({"ok": false, "error": e}),
             }
         }
-        "read_ui" | "read_screen" => match glide_scene() {
-            Ok(v) => {
-                let max = input["max_items"].as_u64().unwrap_or(80).clamp(1, 220) as usize;
-                let elements: Vec<Value> = v["elements"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .take(max)
-                    .map(|e| {
-                        let mut one = json!({"role": e["role"].as_str().unwrap_or_default().trim_start_matches("AX"), "name": e["name"], "cx": e["cx"], "cy": e["cy"]});
-                        if e["value"].as_str().is_some_and(|v| !v.is_empty()) {
-                            one["value"] = e["value"].clone();
-                        }
-                        if e["focused"] == true {
-                            one["focused"] = json!(true);
-                        }
-                        one
-                    })
-                    .collect();
-                json!({"ok": true, "app": v["app"], "title": v["title"], "count": elements.len(), "elements": elements})
-            }
-            Err(e) => json!({"ok": false, "error": e}),
-        },
-        "click_text" => {
-            let needle = input["text"].as_str().unwrap_or("").trim().to_lowercase();
-            if needle.is_empty() {
-                return json!({"ok": false, "error": "Missing text to click"});
-            }
-            let found = glide_scene().map(|v| v["elements"].as_array().cloned().unwrap_or_default());
-            let list = match found {
-                Ok(list) => list,
-                Err(e) => return json!({"ok": false, "error": e}),
-            };
-            let name = |e: &Value| e["name"].as_str().unwrap_or_default().to_lowercase();
-            let usable = |e: &&Value| e["role"] != "AXStaticText";
-            let hit = list.iter().filter(usable).find(|e| name(e) == needle).or_else(|| list.iter().filter(usable).find(|e| name(e).contains(&needle))).or_else(|| list.iter().find(|e| name(e).contains(&needle)));
-            if let Some(el) = hit {
-                let label = crate::tf!("Clicking {what}", what = brief(el["name"].as_str().unwrap_or_default()));
-                let act = json!({"op": "click", "x": el["cx"], "y": el["cy"], "handle": el["handle"], "label": label});
-                if crate::preview::glide_exec_action(&act.to_string()) {
-                    return json!({"ok": true, "clicked": {"role": el["role"], "name": el["name"]}, "x": el["cx"], "y": el["cy"]});
-                }
-                return json!({"ok": false, "error": needs_access()});
-            }
-            json!({"ok": false, "error": format!("Could not find UI element matching '{needle}'")})
-        }
         "screenshot" => {
             let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
             let dir = crate::config::dir().join("cache/screen");
@@ -801,67 +755,6 @@ end tell"#;
                 Err(e) => json!({"ok": false, "error": e.to_string()}),
             }
         }
-        "open_url" => {
-            let url = input["url"].as_str().unwrap_or("").trim();
-            if url.is_empty() || url.chars().any(char::is_whitespace) || !(url.starts_with("http://") || url.starts_with("https://")) {
-                return json!({"ok": false, "error": "URL must start with http:// or https://"});
-            }
-            match Command::new("open").arg(url).status() {
-                Ok(st) if st.success() => json!({"ok": true, "opened": url}),
-                Ok(st) => json!({"ok": false, "error": format!("open exited with {st}")}),
-                Err(e) => json!({"ok": false, "error": e.to_string()}),
-            }
-        }
-        "browser" => {
-            let browser = input["browser"].as_str().unwrap_or("").trim();
-            let bop = input["browser_action"].as_str().unwrap_or("open_url");
-            if !browser.is_empty() {
-                let _ = run_macos_single("focus_window", &json!({"app": browser}));
-                std::thread::sleep(std::time::Duration::from_millis(80));
-            }
-            match bop {
-                "open_url" => {
-                    let url = input["url"].as_str().unwrap_or("").trim();
-                    if url.is_empty() || url.chars().any(char::is_whitespace) || !(url.starts_with("http://") || url.starts_with("https://")) {
-                        return json!({"ok": false, "error": "URL must start with http:// or https://"});
-                    }
-                    if !browser.is_empty() {
-                        let _ = Command::new("open").args(["-a", browser, url]).status();
-                        json!({"ok": true, "url": url, "browser": browser})
-                    } else {
-                        run_macos_single("open_url", &json!({"url": url}))
-                    }
-                }
-                "new_tab" => run_macos_single("key", &json!({"combo": "cmd+t"})),
-                "close_tab" => run_macos_single("key", &json!({"combo": "cmd+w"})),
-                "next_tab" => run_macos_single("key", &json!({"combo": "ctrl+tab"})),
-                "prev_tab" => run_macos_single("key", &json!({"combo": "ctrl+shift+tab"})),
-                "back" => run_macos_single("key", &json!({"combo": "cmd+["})),
-                "forward" => run_macos_single("key", &json!({"combo": "cmd+]"})),
-                "refresh" | "reload" => run_macos_single("key", &json!({"combo": "cmd+r"})),
-                "address_bar" | "navigate" => {
-                    let _ = run_macos_single("key", &json!({"combo": "cmd+l"}));
-                    if let Some(url) = input["url"].as_str().filter(|u| !u.is_empty()) {
-                        std::thread::sleep(std::time::Duration::from_millis(60));
-                        let _ = run_macos_single("type", &json!({"text": url}));
-                        let _ = run_macos_single("key", &json!({"combo": "return"}));
-                    }
-                    json!({"ok": true, "browser_action": bop})
-                }
-                "find" => {
-                    let _ = run_macos_single("key", &json!({"combo": "cmd+f"}));
-                    if let Some(q) = input["text"].as_str().filter(|s| !s.is_empty()) {
-                        std::thread::sleep(std::time::Duration::from_millis(60));
-                        let _ = run_macos_single("type", &json!({"text": q}));
-                        let _ = run_macos_single("key", &json!({"combo": "return"}));
-                    }
-                    json!({"ok": true})
-                }
-                "scroll_down" => run_macos_single("scroll", &json!({"dy": -420})),
-                "scroll_up" => run_macos_single("scroll", &json!({"dy": 420})),
-                _ => json!({"ok": false, "error": format!("Unknown browser_action: {bop}")}),
-            }
-        }
         "clipboard_get" => match Command::new("pbpaste").output() {
             Ok(out) if out.status.success() => json!({"ok": true, "text": String::from_utf8_lossy(&out.stdout)}),
             Ok(out) => json!({"ok": false, "error": String::from_utf8_lossy(&out.stderr).trim()}),
@@ -879,22 +772,6 @@ end tell"#;
                     json!({"ok": true})
                 }
                 Err(e) => json!({"ok": false, "error": e.to_string()}),
-            }
-        }
-        "click" | "double_click" | "right_click" | "middle_click" | "move" | "drag" | "type" | "key" | "scroll" => {
-            let mut act = input.clone();
-            if let Some(obj) = act.as_object_mut() {
-                obj.insert("op".into(), json!(action));
-                obj.insert("label".into(), json!(doing(action, input)));
-                obj.insert("label_named".into(), json!(crate::i18n::tr("Clicking {what}")));
-                if action == "key" && !obj.contains_key("combo") {
-                    obj.insert("combo".into(), input["text"].clone());
-                }
-            }
-            if crate::preview::glide_exec_action(&act.to_string()) {
-                json!({"ok": true})
-            } else {
-                json!({"ok": false, "error": if action == "key" { format!("'{}' is not a key Vouy knows", input["combo"].as_str().or_else(|| input["text"].as_str()).unwrap_or_default()) } else { needs_access() }})
             }
         }
         "applescript" => {
@@ -916,6 +793,195 @@ fn needs_access() -> String {
     crate::i18n::tr("Allow Vouy in System Settings, Privacy & Security, Accessibility. Then try again.")
 }
 
+/// What a driver's answer means, in words the model and the person understand.
+fn refused(code: &str) -> String {
+    match code {
+        #[cfg(target_os = "macos")]
+        "NotAllowed" => needs_access(),
+        #[cfg(not(target_os = "macos"))]
+        "NotAllowed" => crate::i18n::tr("The system does not let Vouy control this computer."),
+        "NotFound" => "that is not on the screen any more".into(),
+        "BadRequest" => "that request is not complete or not valid".into(),
+        // The older helper answers in words.
+        words if words.contains(' ') => words.into(),
+        _ => "the system did not accept that".into(),
+    }
+}
+
+/// Asks the native driver, and the old helper only for what that cannot do on
+/// this desktop.
+fn drive(action: &str, input: &Value) -> Result<Value, String> {
+    match crate::desktop::call(input.clone(), action) {
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        Err(e) if e == "Unsupported" => {
+            let mut req = if input.is_object() { input.clone() } else { json!({}) };
+            req["action"] = json!(action);
+            #[cfg(target_os = "windows")]
+            let v = windows_runtime::call_daemon(&req)?;
+            #[cfg(target_os = "linux")]
+            let v = linux_runtime::call_daemon(&req)?;
+            if v["ok"] == true { Ok(v) } else { Err(v["error"].as_str().unwrap_or("that did not work").to_string()) }
+        }
+        other => other,
+    }
+}
+
+fn is_web(url: &str) -> bool {
+    !url.chars().any(|c| c.is_whitespace() || c.is_control()) && ["http://", "https://"].iter().any(|s| url.strip_prefix(s).is_some_and(|rest| !rest.is_empty()))
+}
+
+/// Hands the address to the system as it is. It is never typed, so no keyboard
+/// layout or suggestion can change it.
+fn open_url(input: &Value) -> Value {
+    let url = input["url"].as_str().unwrap_or("").trim();
+    if !is_web(url) {
+        return json!({"ok": false, "error": "URL must start with http:// or https://"});
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(browser) = input["browser"].as_str().map(str::trim).filter(|b| !b.is_empty() && !b.starts_with('-'))
+        && std::process::Command::new("open").args(["-a", browser, url]).status().is_ok_and(|s| s.success())
+    {
+        return json!({"ok": true, "opened": url});
+    }
+    match drive("open_url", &json!({"url": url})) {
+        Ok(_) => json!({"ok": true, "opened": url}),
+        Err(e) => json!({"ok": false, "error": refused(&e)}),
+    }
+}
+
+/// Shows Vouy's pointer where the next step lands.
+fn show_pointer(action: &str, input: &Value) {
+    let label = doing(action, input);
+    #[cfg(target_os = "macos")]
+    crate::preview::glide_exec_action(&json!({"op": "pointer", "x": input["x"], "y": input["y"], "to_x": input["to_x"], "to_y": input["to_y"], "click": action.ends_with("click"), "label": label}).to_string());
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        let (x, y) = if input["to_x"].is_number() { ("to_x", "to_y") } else { ("x", "y") };
+        let shown = crate::desktop::call(json!({"x": input[x], "y": input[y], "text": label, "window_op": if action.ends_with("click") { "click" } else { "" }}), "pointer");
+        #[cfg(target_os = "linux")]
+        if shown.is_err()
+            && let Some(mut ov) = linux_runtime::overlay_payload_for(action, input)
+        {
+            ov["status"] = json!(label);
+            linux_runtime::send_overlay(&ov);
+        }
+        let _ = shown;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    let _ = label;
+}
+
+/// The mouse and the keys, the same way on every system.
+fn use_input(action: &str, input: &Value) -> Value {
+    let mut act = if input.is_object() { input.clone() } else { json!({}) };
+    for (x, y) in [("x", "y"), ("to_x", "to_y")] {
+        if let (Some(px), Some(py)) = (act[x].as_f64(), act[y].as_f64()) {
+            let at = crate::desktop::place(px, py);
+            (act[x], act[y]) = (json!(at.0), json!(at.1));
+        }
+    }
+    if action == "key" && act["combo"].is_null() {
+        act["combo"] = input["text"].clone();
+    }
+    if action == "scroll" && act["dy"].is_null() {
+        act["dy"] = json!(-240);
+    }
+    // The panel lets go of the keyboard, so nothing is typed into it.
+    #[cfg(target_os = "macos")]
+    crate::preview::glide_exec_action(r#"{"op":"release"}"#);
+    if act["x"].is_number() {
+        show_pointer(action, &act);
+    }
+    match drive(action, &act) {
+        Ok(_) => json!({"ok": true}),
+        Err(e) if action == "key" && (e == "BadRequest" || e == "NotFound") => json!({"ok": false, "error": format!("'{}' is not a key Vouy knows", act["combo"].as_str().unwrap_or_default())}),
+        Err(e) => json!({"ok": false, "error": refused(&e)}),
+    }
+}
+
+fn read_ui(input: &Value) -> Value {
+    match glide_scene() {
+        Ok(v) => {
+            let max = input["max_items"].as_u64().unwrap_or(80).clamp(1, 220) as usize;
+            let elements: Vec<Value> = v["elements"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(max)
+                .map(|e| {
+                    let mut one = json!({"role": e["role"].as_str().unwrap_or_default().trim_start_matches("AX"), "name": e["name"], "cx": e["cx"], "cy": e["cy"]});
+                    if e["value"].as_str().is_some_and(|v| !v.is_empty()) {
+                        one["value"] = e["value"].clone();
+                    }
+                    if e["focused"] == true {
+                        one["focused"] = json!(true);
+                    }
+                    one
+                })
+                .collect();
+            json!({"ok": true, "app": v["app"], "title": v["title"], "count": elements.len(), "elements": elements})
+        }
+        Err(e) => json!({"ok": false, "error": e}),
+    }
+}
+
+fn click_text(input: &Value) -> Value {
+    let needle = input["text"].as_str().unwrap_or("").trim().to_lowercase();
+    if needle.is_empty() {
+        return json!({"ok": false, "error": "Missing text to click"});
+    }
+    let list = match glide_scene() {
+        Ok(v) => v["elements"].as_array().cloned().unwrap_or_default(),
+        Err(e) => return json!({"ok": false, "error": e}),
+    };
+    let name = |e: &Value| e["name"].as_str().unwrap_or_default().to_lowercase();
+    let usable = |e: &&Value| e["role"] != "AXStaticText";
+    let hit = list.iter().filter(usable).find(|e| name(e) == needle).or_else(|| list.iter().filter(usable).find(|e| name(e).contains(&needle))).or_else(|| list.iter().find(|e| name(e).contains(&needle)));
+    let Some(el) = hit else { return json!({"ok": false, "error": format!("Could not find UI element matching '{needle}'")}) };
+    let done = use_input("click", &json!({"x": el["cx"], "y": el["cy"], "handle": el["handle"], "label": el["name"]}));
+    if done["ok"] == true { json!({"ok": true, "clicked": {"role": el["role"], "name": el["name"]}, "x": el["cx"], "y": el["cy"]}) } else { done }
+}
+
+fn browser(input: &Value) -> Value {
+    let op = input["browser_action"].as_str().unwrap_or("open_url");
+    let url = input["url"].as_str().unwrap_or("").trim();
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(60));
+    if op == "open_url" || (matches!(op, "address_bar" | "navigate") && !url.is_empty()) {
+        // "example.com" is fine here, as it is in an address bar.
+        let full = if url.contains("://") { url.to_string() } else { format!("https://{url}") };
+        return open_url(&json!({"url": full, "browser": input["browser"]}));
+    }
+    if let Some(app) = input["browser"].as_str().map(str::trim).filter(|b| !b.is_empty()) {
+        run_single("focus_window", &json!({"app": app}));
+        pause();
+    }
+    let mac = cfg!(target_os = "macos");
+    let combo = match op {
+        "new_tab" => if mac { "cmd+t" } else { "ctrl+t" },
+        "close_tab" => if mac { "cmd+w" } else { "ctrl+w" },
+        "next_tab" => "ctrl+tab",
+        "prev_tab" => "ctrl+shift+tab",
+        "back" => if mac { "cmd+left" } else { "alt+left" },
+        "forward" => if mac { "cmd+right" } else { "alt+right" },
+        "refresh" | "reload" => if mac { "cmd+r" } else { "ctrl+r" },
+        "address_bar" | "navigate" => if mac { "cmd+l" } else { "ctrl+l" },
+        "find" => if mac { "cmd+f" } else { "ctrl+f" },
+        "scroll_down" => return use_input("scroll", &json!({"dy": -420})),
+        "scroll_up" => return use_input("scroll", &json!({"dy": 420})),
+        _ => return json!({"ok": false, "error": format!("Unknown browser_action: {op}")}),
+    };
+    let done = use_input("key", &json!({"combo": combo}));
+    if op == "find"
+        && done["ok"] == true
+        && let Some(text) = input["text"].as_str().filter(|t| !t.is_empty())
+    {
+        pause();
+        use_input("type", &json!({"text": text}));
+        return use_input("key", &json!({"combo": "return"}));
+    }
+    done
+}
+
 /// The app in front with its controls, as fast as each system can give them.
 pub fn glide_scene() -> Result<Value, String> {
     if !crate::config::computer_use_enabled() {
@@ -923,17 +989,17 @@ pub fn glide_scene() -> Result<Value, String> {
     }
     #[cfg(target_os = "macos")]
     {
-        let v = crate::preview::glide_query("scene", "");
-        if v["ok"] == true { Ok(v) } else { Err(needs_access()) }
+        crate::desktop::call(json!({}), "scene").map_err(|e| {
+            if e == "NotAllowed" {
+                // Shows the system's own question, once per start.
+                crate::preview::glide_exec_action(r#"{"op":"ask_access"}"#);
+            }
+            refused(&e)
+        })
     }
-    #[cfg(target_os = "windows")]
-    let answer = windows_runtime::call_daemon(&json!({"action": "scene"}));
-    #[cfg(target_os = "linux")]
-    let answer = linux_runtime::call_daemon(&json!({"action": "scene"}));
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
-        let v = answer?;
-        if v["ok"] == true { Ok(v) } else { Err(v["error"].as_str().unwrap_or("Could not read the screen").to_string()) }
+        drive("scene", &json!({})).map_err(|e| refused(&e))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     Err("Computer use is not supported on this platform.".into())
@@ -941,24 +1007,15 @@ pub fn glide_scene() -> Result<Value, String> {
 
 /// Where the mouse is, to notice when the person takes it.
 pub fn mouse() -> Option<(f64, f64)> {
-    #[cfg(target_os = "macos")]
-    let v = crate::preview::glide_query("mouse", "");
-    #[cfg(target_os = "windows")]
-    let v = windows_runtime::call_daemon(&json!({"action": "mouse"})).ok()?;
-    #[cfg(target_os = "linux")]
-    let v = linux_runtime::call_daemon(&json!({"action": "mouse"})).ok()?;
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    let v = Value::Null;
+    let v = drive("mouse", &json!({})).ok()?;
     Some((v["x"].as_f64()?, v["y"].as_f64()?))
 }
 
 pub fn has_app(name: &str) -> bool {
     #[cfg(target_os = "macos")]
     return crate::preview::glide_query("has_app", name)["ok"] == true;
-    #[cfg(target_os = "windows")]
-    return windows_runtime::call_daemon(&json!({"action": "has_app", "app": name})).is_ok_and(|v| v["ok"] == true);
-    #[cfg(target_os = "linux")]
-    return linux_runtime::call_daemon(&json!({"action": "has_app", "app": name})).is_ok_and(|v| v["ok"] == true);
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    return drive("has_app", &json!({"app": name})).is_ok();
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = name;
@@ -1011,11 +1068,13 @@ fn doing(action: &str, input: &Value) -> Option<String> {
 }
 
 /// Runs `take` while Vouy's pointer is off the screen, so it is never in a picture.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 pub fn without_overlay<T>(take: impl FnOnce() -> T) -> T {
     let set = |on: bool| {
         #[cfg(target_os = "macos")]
         crate::preview::glide_exec_action(&json!({"op": "capturing", "on": on}).to_string());
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        let _ = crate::desktop::call(json!({"window_op": if on { "on" } else { "off" }}), "capturing");
         #[cfg(target_os = "linux")]
         linux_runtime::capturing(on);
     };
@@ -1037,6 +1096,21 @@ fn run_single(action: &str, input: &Value) -> Value {
         let ms = input["ms"].as_i64().unwrap_or(300).clamp(10, 10_000) as u64;
         std::thread::sleep(std::time::Duration::from_millis(ms));
         return json!({"ok": true, "waited_ms": ms});
+    }
+    match action {
+        "click" | "double_click" | "right_click" | "middle_click" | "move" | "drag" | "type" | "key" | "scroll" => return use_input(action, input),
+        "click_text" => return click_text(input),
+        "read_ui" | "read_screen" => return read_ui(input),
+        "open_url" => return open_url(input),
+        "browser" => return browser(input),
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        "open_app" | "focus_window" | "list_windows" => match crate::desktop::call(input.clone(), action) {
+            Ok(v) => return v,
+            Err(e) if action == "open_app" && e == "NotFound" => return json!({"ok": false, "error": format!("No app named '{}' is installed", input["app"].as_str().unwrap_or_default())}),
+            // The older way knows a few more cases.
+            Err(_) => {}
+        },
+        _ => {}
     }
     #[cfg(target_os = "linux")]
     {
@@ -1138,6 +1212,19 @@ fn start(action: &str, input: &Value, agent: bool) -> Value {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn links_open_as_they_are_or_not_at_all() {
+        for good in ["https://example.com/a?b=1&c=2#d", "http://localhost:3000"] {
+            assert!(super::is_web(good), "{good}");
+        }
+        for bad in ["", "https://", "file:///etc/passwd", "javascript:alert(1)", "https://a b", "https://a\nb", "-a Terminal"] {
+            assert!(!super::is_web(bad), "{bad}");
+            assert_eq!(super::open_url(&json!({"url": bad}))["ok"], false);
+        }
+        // A bad address typed into the bar never becomes keys.
+        assert_eq!(super::browser(&json!({"browser_action": "navigate", "url": "file:///etc/passwd"}))["ok"], false);
+    }
 
     #[test]
     fn a_terminal_is_no_way_around_permission() {

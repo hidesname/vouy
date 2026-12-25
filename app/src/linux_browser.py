@@ -1,441 +1,449 @@
 #!/usr/bin/env python3
-"""
-Vouy Embedded Linux Browser Engine (PySide6 QtWebEngine / Chromium).
+"""The page behind the Linux browser panel: Chromium, through PySide6 QtWebEngine.
 
-Runs a full offscreen QWebEngineView controlled over stdin/stdout JSON-lines:
-- Full HTML5 / CSS3 / JS / React / Astro / Vite / localhost support
-- Live JPEG frame capture into ~/.vouy/cache/preview/ for crisp GPUI rendering
-- Real click, double-click, scroll, key/text input, Back/Forward/Reload
-- Element Inspector mode (click element -> returns CSS selector & text)
-- Live JS console log & error capture + DOM summary + PNG snapshots
+Vouy talks to it in JSON lines over stdin and stdout. A page's pixels go through
+a file in shared memory, one frame at a time: the next one is taken once Vouy
+says it read the last. A page that moves runs at up to 60 frames a second, and
+a still one costs next to nothing.
 """
 import base64
 import hashlib
 import html
 import json
-import math
 import os
+import shutil
+import signal
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
 
 from PySide6 import QtCore, QtGui, QtWidgets
-from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineSettings
+from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile, QWebEngineScript, QWebEngineSettings
 from PySide6.QtWebEngineWidgets import QWebEngineView
 
+Qt = QtCore.Qt
+HERE = Path(__file__).resolve().parent
+PICKED = "__vouy_inspected__"
+FAST, CALM, STILL = 16, 60, 250
 
-CACHE_DIR = Path.home() / ".vouy" / "cache" / "preview"
-CACHE_DIR.mkdir(parents=True, exist_ok=True)
+KEYS = {
+    "enter": Qt.Key.Key_Return, "backspace": Qt.Key.Key_Backspace, "delete": Qt.Key.Key_Delete,
+    "tab": Qt.Key.Key_Tab, "escape": Qt.Key.Key_Escape, "left": Qt.Key.Key_Left, "right": Qt.Key.Key_Right,
+    "up": Qt.Key.Key_Up, "down": Qt.Key.Key_Down, "space": Qt.Key.Key_Space, "home": Qt.Key.Key_Home,
+    "end": Qt.Key.Key_End, "pageup": Qt.Key.Key_PageUp, "pagedown": Qt.Key.Key_PageDown, "insert": Qt.Key.Key_Insert,
+    **{f"f{n}": Qt.Key(Qt.Key.Key_F1.value + n - 1) for n in range(1, 13)},
+}
+BUTTONS = {"left": Qt.MouseButton.LeftButton, "right": Qt.MouseButton.RightButton, "middle": Qt.MouseButton.MiddleButton}
+CURSORS = {
+    Qt.CursorShape.PointingHandCursor: "hand", Qt.CursorShape.IBeamCursor: "text", Qt.CursorShape.CrossCursor: "cross",
+    Qt.CursorShape.OpenHandCursor: "grab", Qt.CursorShape.ClosedHandCursor: "grabbing",
+    Qt.CursorShape.SizeHorCursor: "ew", Qt.CursorShape.SplitHCursor: "ew", Qt.CursorShape.SizeVerCursor: "ns",
+    Qt.CursorShape.SplitVCursor: "ns", Qt.CursorShape.ForbiddenCursor: "no",
+}
 
 
-class ConsolePage(QWebEnginePage):
-    def __init__(self, profile, on_console):
-        super().__init__(profile)
+def script(name):
+    return (HERE / name).read_text(encoding="utf-8")
+
+
+class Page(QWebEnginePage):
+    def __init__(self, profile, on_console, parent=None):
+        super().__init__(profile, parent)
         self._on_console = on_console
 
-    def javaScriptConsoleMessage(self, level, message, lineNumber, sourceID):
-        lvl_name = "log"
-        if level == QWebEnginePage.JavaScriptConsoleMessageLevel.WarningMessageLevel:
-            lvl_name = "warn"
-        elif level == QWebEnginePage.JavaScriptConsoleMessageLevel.ErrorMessageLevel:
-            lvl_name = "error"
-        src = Path(sourceID).name if sourceID else ""
-        loc = f" ({src}:{lineNumber})" if src and lineNumber else ""
-        self._on_console(lvl_name, f"[{lvl_name}] {message}{loc}")
+    def javaScriptConsoleMessage(self, level, message, line, source):
+        levels = QWebEnginePage.JavaScriptConsoleMessageLevel
+        name = {levels.WarningMessageLevel: "warn", levels.ErrorMessageLevel: "error"}.get(level, "log")
+        where = f" ({Path(source).name}:{line})" if source and line else ""
+        self._on_console(name, message, where)
+
+    def createWindow(self, _kind):
+        return self
 
 
-class LinuxBrowserHost(QtCore.QObject):
-    command_received = QtCore.Signal(dict)
+def setup(view):
+    a = QWebEngineSettings.WebAttribute
+    s = view.settings()
+    s.setAttribute(a.LocalContentCanAccessRemoteUrls, True)
+    s.setAttribute(a.LocalContentCanAccessFileUrls, True)
+    s.setAttribute(a.WebGLEnabled, True)
+    s.setAttribute(a.ScrollAnimatorEnabled, True)
+    s.setAttribute(a.ShowScrollBars, False)
+    view.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
 
-    def __init__(self, instance_id: int):
+
+class Browser(QtCore.QObject):
+    command = QtCore.Signal(dict)
+
+    def __init__(self, keep):
         super().__init__()
-        self.instance_id = instance_id
-        self.width = 640
-        self.height = 560
-        self.visible = True
-        self.loading = False
-        self.inspect_mode = False
-        self.console_logs: list[str] = []
-        self.error_count = 0
-        self.dom_summary = ""
-        self.inspected_queue: list[str] = []
-        self.frame_seq = 0
-        self.last_frame = ""
-        self.last_frame_hash = ""
-        self.recent_frames: list[Path] = []
-        self.last_url = ""
+        self.visible, self.loading, self.inspect = True, False, False
+        self.logs, self.errors, self.dom, self.url = [], 0, "", ""
+        self.held = Qt.MouseButton.NoButton
+        self.always = False
+        self.seq, self.waiting, self.sent_at, self.last = 0, False, 0.0, None
+        self.lively = 0.0
+        self.wheel = [0.0, 0.0]
+        shm = "/dev/shm" if os.access("/dev/shm", os.W_OK) else None
+        self.dir = Path(tempfile.mkdtemp(prefix="vouy-page-", dir=shm))
+        self.frame = self.dir / "frame"
 
-        self.profile = QWebEngineProfile.defaultProfile()
-        self.page = ConsolePage(self.profile, self._record_console)
+        if keep:
+            self.profile = QWebEngineProfile("vouy", self)
+            self.profile.setPersistentStoragePath(str(Path(keep) / "data"))
+            self.profile.setCachePath(str(Path(keep) / "cache"))
+        else:
+            self.profile = QWebEngineProfile(self)
+        page_script = QWebEngineScript()
+        page_script.setSourceCode(script("preview_page.js"))
+        page_script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
+        page_script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        self.profile.scripts().insert(page_script)
+
         self.view = QWebEngineView()
+        self.page = Page(self.profile, self.on_console, self.view)
         self.view.setPage(self.page)
-        self.view.setAttribute(QtCore.Qt.WidgetAttribute.WA_DontShowOnScreen, True)
-        s = self.view.settings()
-        s.setAttribute(QWebEngineSettings.WebAttribute.JavascriptEnabled, True)
-        s.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, False)
-        s.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, False)
-        s.setAttribute(QWebEngineSettings.WebAttribute.LocalStorageEnabled, True)
-        s.setAttribute(QWebEngineSettings.WebAttribute.WebGLEnabled, True)
-        self.view.resize(self.width, self.height)
+        setup(self.view)
+        self.view.resize(640, 560)
         self.view.show()
+        self.view.loadStarted.connect(self.on_start)
+        self.view.loadFinished.connect(self.on_finish)
+        self.view.urlChanged.connect(self.on_url)
+        self.command.connect(self.handle)
+        self.watched = set()
+        self.watch(self.view)
 
-        self.view.loadStarted.connect(self._on_load_started)
-        self.view.loadFinished.connect(self._on_load_finished)
-        self.view.urlChanged.connect(self._on_url_changed)
-        self.command_received.connect(self._handle)
+        self.clock = QtCore.QTimer(self, timerType=Qt.TimerType.PreciseTimer)
+        self.clock.timeout.connect(self.tick)
+        self.clock.start(FAST)
+        self.saying = QtCore.QTimer(self, singleShot=True, interval=40)
+        self.saying.timeout.connect(self.say_state)
+        self.reading = QtCore.QTimer(self, singleShot=True, interval=300)
+        self.reading.timeout.connect(self.read_dom)
 
-        # Lightweight periodic refresh while visible (catches HMR, animations, SPA changes)
-        self.idle_timer = QtCore.QTimer(self)
-        self.idle_timer.setInterval(900)
-        self.idle_timer.timeout.connect(self._on_idle_tick)
-        self.idle_timer.start()
+    def emit(self, what):
+        try:
+            sys.stdout.write(json.dumps(what) + "\n")
+            sys.stdout.flush()
+        except (BrokenPipeError, ValueError):
+            QtWidgets.QApplication.quit()
 
-        self._burst_timer = QtCore.QTimer(self)
-        self._burst_timer.setInterval(120)
-        self._burst_timer.timeout.connect(self._on_burst_tick)
-        self._burst_left = 0
+    def changed(self):
+        if not self.saying.isActive():
+            self.saying.start()
 
-    def _emit(self, payload: dict):
-        sys.stdout.write(json.dumps(payload) + "\n")
-        sys.stdout.flush()
-
-    def _emit_state(self):
-        hist = self.view.history()
-        url = self.view.url().toString() or self.last_url
-        self._emit({
-            "event": "state",
-            "url": url,
-            "can_back": hist.canGoBack(),
-            "can_forward": hist.canGoForward(),
-            "loading": self.loading,
-            "frame": self.last_frame,
-            "errors": self.error_count,
-            "console": self.console_logs[-80:],
-            "dom": self.dom_summary,
-            "inspected": self.inspected_queue.pop(0) if self.inspected_queue else None,
+    def say_state(self):
+        history = self.view.history()
+        self.emit({
+            "event": "state", "url": self.view.url().toString() or self.url, "can_back": history.canGoBack(),
+            "can_forward": history.canGoForward(), "loading": self.loading, "errors": self.errors,
+            "console": self.logs[-80:], "dom": self.dom,
         })
 
-    def _record_console(self, level: str, line: str):
-        self.console_logs.append(line[:500])
-        if len(self.console_logs) > 200:
-            self.console_logs = self.console_logs[-160:]
-        if level == "error":
-            self.error_count += 1
-        self._emit_state()
-
-    def _capture_frame(self, force: bool = False):
-        if not self.visible and not force:
+    def on_console(self, level, message, where):
+        if message.startswith(PICKED):
+            if self.inspect:
+                self.inspect = False
+                self.emit({"event": "inspected", "value": message[len(PICKED):]})
             return
-        try:
-            pix = self.view.grab()
-            if pix.isNull():
-                return
-            ba = QtCore.QByteArray()
-            buf = QtCore.QBuffer(ba)
-            buf.open(QtCore.QIODevice.OpenModeFlag.WriteOnly)
-            pix.save(buf, "JPG", 86)
-            raw = bytes(ba.data())
-            if not raw:
-                return
-            digest = hashlib.blake2b(raw, digest_size=12).hexdigest()
-            if digest == self.last_frame_hash and not force:
-                return
-            self.last_frame_hash = digest
-            self.frame_seq += 1
-            out = CACHE_DIR / f"live-{self.instance_id}-{self.frame_seq}.jpg"
-            tmp = CACHE_DIR / f".live-{self.instance_id}-{self.frame_seq}.tmp"
-            tmp.write_bytes(raw)
-            os.replace(tmp, out)
-            self.last_frame = str(out)
-            self.recent_frames.append(out)
-            while len(self.recent_frames) > 3:
-                old = self.recent_frames.pop(0)
-                try:
-                    old.unlink(missing_ok=True)
-                except Exception:
-                    pass
-            self._emit_state()
-        except Exception:
-            pass
+        self.logs = self.logs[-199:] + [f"[{level}] {message}{where}"[:500]]
+        self.errors += level == "error"
+        self.changed()
 
-    def _trigger_burst(self, count: int = 5):
-        self._burst_left = max(self._burst_left, count)
-        if not self._burst_timer.isActive():
-            self._burst_timer.start()
-
-    def _on_burst_tick(self):
-        self._capture_frame()
-        self._burst_left -= 1
-        if self._burst_left <= 0:
-            self._burst_timer.stop()
-
-    def _on_idle_tick(self):
-        if self.visible and self.last_url:
-            self._capture_frame()
-
-    def _on_load_started(self):
+    def on_start(self):
         self.loading = True
-        self._emit_state()
-        self._trigger_burst(4)
+        self.wake(3)
+        self.changed()
 
-    def _on_url_changed(self, qurl: QtCore.QUrl):
-        u = qurl.toString()
-        if u and u != "about:blank":
-            self.last_url = u
-        self._emit_state()
-
-    def _refresh_dom_summary(self):
-        js = """
-        (() => {
-            try {
-                const title = document.title || '';
-                const headings = Array.from(document.querySelectorAll('h1,h2,h3'))
-                    .slice(0, 12)
-                    .map(h => (h.innerText || '').trim())
-                    .filter(Boolean);
-                const text = (document.body ? document.body.innerText : '').replace(/\\s+/g, ' ').trim().slice(0, 2600);
-                return JSON.stringify({ title, url: location.href, headings, text });
-            } catch (e) {
-                return JSON.stringify({ error: String(e) });
-            }
-        })()
-        """
-        def cb(val):
-            if isinstance(val, str):
-                self.dom_summary = val
-                self._emit_state()
-        self.page.runJavaScript(js, cb)
-
-    def _on_load_finished(self, _ok: bool):
+    def on_finish(self, _ok):
         self.loading = False
-        self._refresh_dom_summary()
-        self._capture_frame(force=True)
-        self._trigger_burst(4)
+        self.wake(2)
+        self.read_dom()
+        if self.inspect:
+            self.page.runJavaScript("window.__vouySetInspect(true)")
+        self.changed()
 
-    def _handle_click(self, x: float, y: float):
-        ix = max(0, min(self.width - 1, int(round(x))))
-        iy = max(0, min(self.height - 1, int(round(y))))
-        if self.inspect_mode:
-            js = f"""
-            (() => {{
-                const el = document.elementFromPoint({ix}, {iy});
-                if (!el) return '';
-                let sel = el.tagName.toLowerCase();
-                if (el.id) sel += '#' + el.id;
-                else if (el.className && typeof el.className === 'string') {{
-                    const cls = el.className.trim().split(/\\s+/).slice(0, 2).join('.');
-                    if (cls) sel += '.' + cls;
-                }}
-                const text = (el.innerText || el.getAttribute('aria-label') || el.value || '').trim().slice(0, 120);
-                return JSON.stringify({{ selector: sel, text }});
-            }})()
-            """
-            def cb(val):
-                if isinstance(val, str) and val:
-                    self.inspect_mode = False
-                    self.inspected_queue.append(val)
-                    self._emit_state()
-            self.page.runJavaScript(js, cb)
+    def on_url(self, url):
+        if url.toString() not in ("", "about:blank"):
+            self.url = url.toString()
+        self.changed()
+
+    def read_dom(self):
+        def done(value):
+            if isinstance(value, str):
+                self.dom = value
+                self.changed()
+        self.page.runJavaScript(script("preview_dom.js"), done)
+
+    def eventFilter(self, target, event):
+        kind = event.type()
+        if kind in (QtCore.QEvent.Type.Paint, QtCore.QEvent.Type.UpdateRequest):
+            self.wake(0.15)
+        elif kind == QtCore.QEvent.Type.CursorChange and isinstance(target, QtWidgets.QWidget):
+            self.emit({"event": "cursor", "value": CURSORS.get(target.cursor().shape(), "")})
+        elif kind == QtCore.QEvent.Type.ChildAdded:
+            QtCore.QTimer.singleShot(0, lambda: self.watch(self.view))
+        return False
+
+    def watch(self, widget):
+        """Follows the widgets that draw a page. Watching the whole app crashes
+        in Qt's private objects."""
+        for w in [widget, *widget.findChildren(QtWidgets.QWidget)]:
+            if id(w) not in self.watched:
+                self.watched.add(id(w))
+                w.installEventFilter(self)
+
+    def wake(self, seconds):
+        self.lively = max(self.lively, time.monotonic() + seconds)
+        if self.clock.interval() != FAST:
+            self.clock.start(FAST)
+
+    def popups(self):
+        """Lists the page opened over itself, such as a select's choices."""
+        found = [w for w in QtWidgets.QApplication.topLevelWidgets() if w is not self.view and w.isVisible() and w.width() > 1]
+        for w in found:
+            if not w.testAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen):
+                w.hide()
+                w.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+                w.show()
+        return found
+
+    def picture(self):
+        shot = self.view.grab().toImage()
+        over = self.popups()
+        if over:
+            painter = QtGui.QPainter(shot)
+            home = self.view.mapToGlobal(QtCore.QPoint(0, 0))
+            for popup in over:
+                painter.drawPixmap(popup.mapToGlobal(QtCore.QPoint(0, 0)) - home, popup.grab())
+            painter.end()
+        return shot.convertToFormat(QtGui.QImage.Format.Format_ARGB32_Premultiplied)
+
+    def tick(self):
+        now = time.monotonic()
+        if self.waiting and now - self.sent_at < 1:
             return
-
-        # Deliver real Qt mouse press/release to the WebEngine focus proxy + JS focus/click fallback
-        target = self.view.focusProxy() or self.view
-        pos = QtCore.QPointF(float(ix), float(iy))
-        ev_down = QtGui.QMouseEvent(
-            QtCore.QEvent.Type.MouseButtonPress,
-            pos,
-            pos,
-            QtCore.Qt.MouseButton.LeftButton,
-            QtCore.Qt.MouseButton.LeftButton,
-            QtCore.Qt.KeyboardModifier.NoModifier,
-        )
-        ev_up = QtGui.QMouseEvent(
-            QtCore.QEvent.Type.MouseButtonRelease,
-            pos,
-            pos,
-            QtCore.Qt.MouseButton.LeftButton,
-            QtCore.Qt.MouseButton.NoButton,
-            QtCore.Qt.KeyboardModifier.NoModifier,
-        )
-        QtWidgets.QApplication.sendEvent(target, ev_down)
-        QtWidgets.QApplication.sendEvent(target, ev_up)
-        self._trigger_burst(5)
-        QtCore.QTimer.singleShot(250, self._refresh_dom_summary)
-
-    def _handle_scroll(self, x: float, y: float, dx: float, dy: float):
-        if not (math.isfinite(dx) and math.isfinite(dy)):
+        if not self.visible:
+            self.clock.start(STILL)
             return
-        ix = max(0, min(self.width - 1, int(round(x))))
-        iy = max(0, min(self.height - 1, int(round(y))))
-        sdx = max(-2000.0, min(2000.0, -dx))
-        sdy = max(-2000.0, min(2000.0, -dy))
-        js = f"""
-        (() => {{
-            let el = document.elementFromPoint({ix}, {iy});
-            while (el && el !== document.body && el !== document.documentElement) {{
-                const st = getComputedStyle(el);
-                if ((st.overflowY === 'auto' || st.overflowY === 'scroll') && el.scrollHeight > el.clientHeight) {{
-                    el.scrollBy({sdx:.1f}, {sdy:.1f});
-                    return;
-                }}
-                el = el.parentElement;
-            }}
-            window.scrollBy({sdx:.1f}, {sdy:.1f});
-        }})()
-        """
-        self.page.runJavaScript(js)
-        self._trigger_burst(3)
+        shot = self.picture()
+        if shot.isNull():
+            return
+        pixels = bytes(shot.constBits())
+        if pixels == self.last:
+            pace = FAST if self.always or now < self.lively else CALM if now < self.lively + 2 else STILL
+            if self.clock.interval() != pace:
+                self.clock.start(pace)
+            return
+        self.last = pixels
+        self.wake(0.4)
+        self.frame.write_bytes(pixels)
+        self.seq += 1
+        self.waiting, self.sent_at = True, now
+        self.emit({"event": "frame", "path": str(self.frame), "seq": self.seq, "w": shot.width(), "h": shot.height(), "stride": shot.bytesPerLine()})
 
-    def _handle_key(self, text: str, key_name: str):
-        target = self.view.focusProxy() or self.view
-        key_map = {
-            "enter": QtCore.Qt.Key.Key_Return,
-            "return": QtCore.Qt.Key.Key_Return,
-            "backspace": QtCore.Qt.Key.Key_Backspace,
-            "delete": QtCore.Qt.Key.Key_Delete,
-            "tab": QtCore.Qt.Key.Key_Tab,
-            "escape": QtCore.Qt.Key.Key_Escape,
-            "left": QtCore.Qt.Key.Key_Left,
-            "right": QtCore.Qt.Key.Key_Right,
-            "up": QtCore.Qt.Key.Key_Up,
-            "down": QtCore.Qt.Key.Key_Down,
-            "space": QtCore.Qt.Key.Key_Space,
-        }
-        qt_key = key_map.get(key_name.lower(), 0)
-        if qt_key:
-            ev1 = QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, qt_key, QtCore.Qt.KeyboardModifier.NoModifier, text)
-            ev2 = QtGui.QKeyEvent(QtCore.QEvent.Type.KeyRelease, qt_key, QtCore.Qt.KeyboardModifier.NoModifier, text)
-            QtWidgets.QApplication.sendEvent(target, ev1)
-            QtWidgets.QApplication.sendEvent(target, ev2)
-        elif text:
-            for ch in text:
-                ev1 = QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, 0, QtCore.Qt.KeyboardModifier.NoModifier, ch)
-                ev2 = QtGui.QKeyEvent(QtCore.QEvent.Type.KeyRelease, 0, QtCore.Qt.KeyboardModifier.NoModifier, ch)
-                QtWidgets.QApplication.sendEvent(target, ev1)
-                QtWidgets.QApplication.sendEvent(target, ev2)
-        self._trigger_burst(3)
+    def target(self, x, y):
+        """What is under a point of the page, and where in it."""
+        spot = self.view.mapToGlobal(QtCore.QPoint(round(x), round(y)))
+        for popup in reversed(self.popups()):
+            if popup.rect().contains(popup.mapFromGlobal(spot)):
+                return popup.focusProxy() or popup.childAt(popup.mapFromGlobal(spot)) or popup, spot
+        return self.view.focusProxy() or self.view, spot
 
-    def _load_video(self, raw: str):
+    def modifiers(self, cmd):
+        m = Qt.KeyboardModifier
+        out = m.NoModifier
+        for name, value in (("ctrl", m.ControlModifier), ("shift", m.ShiftModifier), ("alt", m.AltModifier)):
+            if cmd.get(name):
+                out |= value
+        return out
+
+    def mouse(self, cmd):
+        kind = QtCore.QEvent.Type
+        phase = cmd.get("phase")
+        button = BUTTONS.get(cmd.get("button"), Qt.MouseButton.LeftButton)
+        what = kind.MouseMove
+        if phase == "down":
+            what = kind.MouseButtonDblClick if cmd.get("count") == 2 else kind.MouseButtonPress
+            self.held = button
+        elif phase == "up":
+            what, self.held = kind.MouseButtonRelease, Qt.MouseButton.NoButton
+        elif not cmd.get("held"):
+            self.held = Qt.MouseButton.NoButton
+        widget, spot = self.target(float(cmd["x"]), float(cmd["y"]))
+        local = QtCore.QPointF(widget.mapFromGlobal(spot))
+        event = QtGui.QMouseEvent(what, local, QtCore.QPointF(spot), Qt.MouseButton.NoButton if what == kind.MouseMove else button, self.held, self.modifiers(cmd))
+        QtWidgets.QApplication.sendEvent(widget, event)
+        self.wake(0.6 if phase != "move" else 0.2)
+        if phase == "up":
+            self.reading.start()
+
+    def scroll(self, cmd):
+        widget, spot = self.target(float(cmd["x"]), float(cmd["y"]))
+        self.wheel[0] += float(cmd["dx"]) * 2
+        self.wheel[1] += float(cmd["dy"]) * 2
+        step = QtCore.QPoint(int(self.wheel[0]), int(self.wheel[1]))
+        self.wheel[0] -= step.x()
+        self.wheel[1] -= step.y()
+        if step.isNull():
+            return
+        event = QtGui.QWheelEvent(QtCore.QPointF(widget.mapFromGlobal(spot)), QtCore.QPointF(spot), QtCore.QPoint(), step, Qt.MouseButton.NoButton, self.modifiers(cmd), Qt.ScrollPhase.NoScrollPhase, False)
+        QtWidgets.QApplication.sendEvent(widget, event)
+        self.wake(0.6)
+
+    def key(self, cmd):
+        name, text, mods = str(cmd.get("key", "")), str(cmd.get("text") or ""), self.modifiers(cmd)
+        if cmd.get("ctrl") and not cmd.get("alt") and name in ("c", "x"):
+            if self.page.hasSelection():
+                self.emit({"event": "copy", "value": self.page.selectedText()})
+        code = KEYS.get(name)
+        if code is None:
+            code = Qt.Key(ord(name.upper())) if len(name) == 1 and ord(name.upper()) < 0x10000 and name.isascii() else Qt.Key.Key_unknown
+        if name == "enter":
+            text = "\r"
+        elif name == "space" and not text:
+            text = " "
+        if cmd.get("ctrl"):
+            text = ""
+        popups = self.popups()
+        widget = (popups[-1].focusProxy() or popups[-1]) if popups else (self.view.focusProxy() or self.view)
+        for kind in (QtCore.QEvent.Type.KeyPress, QtCore.QEvent.Type.KeyRelease):
+            QtWidgets.QApplication.sendEvent(widget, QtGui.QKeyEvent(kind, code, mods, text))
+        self.wake(0.6)
+        self.reading.start()
+
+    def paste(self, text):
+        self.page.runJavaScript(f"document.execCommand('insertText', false, {json.dumps(text)})")
+        self.wake(0.6)
+
+    def play(self, raw):
         url = QtCore.QUrl(raw)
-        if not url.isValid() or url.scheme() not in ("file", "https", "http"):
-            return
         local = url.isLocalFile()
-        if (local and url.host()) or (not local and not url.host()):
+        if not url.isValid() or url.scheme() not in ("file", "https", "http") or local == bool(url.host()):
             return
-        scope = "file:" if local else "https: http:"
-        settings = self.view.settings()
-        settings.setAttribute(QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture, False)
-        settings.setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls, local)
-        self.last_url = raw
-        self.idle_timer.setInterval(100)
+        self.view.settings().setAttribute(QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture, False)
+        self.url, self.always = raw, True
         source = html.escape(bytes(url.toEncoded()).decode("ascii"), quote=True)
-        # Only the video is loaded. A URL returning HTML never becomes a page.
-        script = """const video = document.querySelector('video');
+        code = """const video = document.querySelector('video');
         function unavailable() {
             video.hidden = true;
             document.querySelector('p').hidden = false;
         }
         video.addEventListener('error', unavailable);
         if (video.error) unavailable();"""
-        digest = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode("ascii")
+        digest = base64.b64encode(hashlib.sha256(code.encode()).digest()).decode("ascii")
+        # Only the video is loaded. A URL returning HTML never becomes a page.
         document = f"""<!doctype html><meta charset=utf-8>
-          <meta http-equiv=Content-Security-Policy content="default-src 'none'; media-src {scope}; style-src 'unsafe-inline'; script-src 'sha256-{digest}'">
+          <meta http-equiv=Content-Security-Policy content="default-src 'none'; media-src {'file:' if local else 'https: http:'}; style-src 'unsafe-inline'; script-src 'sha256-{digest}'">
           <style>html,body,video{{margin:0;width:100%;height:100%;background:#121212}}
           p{{margin:0;padding:24px;color:#eee;font:16px sans-serif}}</style>
           <video controls autoplay playsinline src="{source}"></video>
           <p hidden>This video couldn’t play here. Try opening it externally.</p>
-          <script>{script}</script>"""
-        base = QtCore.QUrl.fromLocalFile(str(Path(url.toLocalFile()).parent) + "/") if local else QtCore.QUrl()
-        self.page.setHtml(document, base)
-        self._trigger_burst(6)
+          <script>{code}</script>"""
+        self.page.setHtml(document, QtCore.QUrl.fromLocalFile(str(Path(url.toLocalFile()).parent) + "/") if local else QtCore.QUrl())
 
     @QtCore.Slot(dict)
-    def _handle(self, cmd: dict):
-        op = str(cmd.get("op", "")).lower()
-        if op == "quit":
-            QtWidgets.QApplication.quit()
-            return
-        if op == "load":
-            url = str(cmd.get("url", "")).strip()
-            low = url.lower()
-            if url and (low.startswith("http://") or low.startswith("https://") or low.startswith("file://") or low.startswith("data:text/html")):
-                self.last_url = url
-                self.view.setUrl(QtCore.QUrl(url))
-                self._trigger_burst(6)
-        elif op == "video":
-            self._load_video(str(cmd.get("url", "")))
-        elif op == "reload":
-            self.view.reload()
-            self._trigger_burst(5)
-        elif op == "back":
-            self.view.back()
-            self._trigger_burst(4)
-        elif op == "forward":
-            self.view.forward()
-            self._trigger_burst(4)
-        elif op == "resize":
-            w = max(240, min(2200, int(cmd.get("w", self.width))))
-            h = max(200, min(1600, int(cmd.get("h", self.height))))
-            vis = bool(cmd.get("visible", self.visible))
-            changed = (w != self.width or h != self.height)
-            self.visible = vis
-            if changed:
-                self.width, self.height = w, h
-                self.view.resize(w, h)
-                self._trigger_burst(3)
-        elif op == "click":
-            self._handle_click(float(cmd.get("x", 0)), float(cmd.get("y", 0)))
+    def handle(self, cmd):
+        op = cmd.get("op")
+        if op == "ack":
+            self.waiting = False
+        elif op == "mouse":
+            self.mouse(cmd)
         elif op == "scroll":
-            self._handle_scroll(float(cmd.get("x", 0)), float(cmd.get("y", 0)), float(cmd.get("dx", 0)), float(cmd.get("dy", 0)))
+            self.scroll(cmd)
         elif op == "key":
-            self._handle_key(str(cmd.get("text", "")), str(cmd.get("key", "")))
+            self.key(cmd)
+        elif op == "paste":
+            self.paste(str(cmd.get("text", "")))
+        elif op == "load":
+            url = str(cmd.get("url", "")).strip()
+            if url.lower().startswith(("http://", "https://", "file://", "data:text/html")):
+                self.url = url
+                self.view.setUrl(QtCore.QUrl(url))
+        elif op == "video":
+            self.play(str(cmd.get("url", "")))
+        elif op in ("reload", "back", "forward"):
+            getattr(self.view, op)()
+        elif op == "resize":
+            self.visible = bool(cmd.get("visible", True))
+            self.view.resize(max(1, min(4000, int(cmd["w"]))), max(1, min(3000, int(cmd["h"]))))
+            if self.visible:
+                self.wake(0.5)
         elif op == "console_clear":
-            self.console_logs.clear()
-            self.error_count = 0
-            self._emit_state()
+            self.logs, self.errors = [], 0
+            self.changed()
         elif op == "set_inspect":
-            self.inspect_mode = bool(cmd.get("enabled", False))
+            self.inspect = bool(cmd.get("enabled"))
+            self.page.runJavaScript(f"window.__vouySetInspect({json.dumps(self.inspect)})")
         elif op == "snapshot":
-            path = str(cmd.get("path", "")).strip()
-            ok = False
-            if path:
-                try:
-                    dest = Path(path)
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    tmp = dest.with_suffix(".tmp.png")
-                    pix = self.view.grab()
-                    if not pix.isNull() and pix.save(str(tmp), "PNG"):
-                        os.replace(tmp, dest)
-                        ok = True
-                except Exception:
-                    ok = False
-            self._emit({"event": "snapshot", "path": path, "ok": ok})
+            path = Path(str(cmd["path"]))
+            part = path.with_suffix(".part")
+            ok = self.view.grab().save(str(part), "PNG")
+            if ok:
+                os.replace(part, path)
+            self.emit({"event": "snapshot", "path": str(path), "ok": ok})
         elif op == "refresh_dom":
-            self._refresh_dom_summary()
+            self.read_dom()
+        elif op == "quit":
+            QtWidgets.QApplication.quit()
+
+    def close(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def audit(app, url, width, height, wait, png):
+    """Opens a page out of sight, and prints how it looks at one size."""
+    errors = []
+    view = QWebEngineView()
+    page = Page(QWebEngineProfile(app), lambda level, text, where: errors.append((text + where)[:500]) if level == "error" and len(errors) < 20 else None, view)
+    view.setPage(page)
+    setup(view)
+    view.resize(width, height)
+    view.show()
+
+    def finish(report):
+        report.update(width=width, height=height, consoleErrors=errors, consoleErrorCount=len(errors))
+        report["snapshotOk"] = "error" not in report and view.grab().save(png, "PNG")
+        print(json.dumps(report), flush=True)
+        app.quit()
+
+    def loaded(ok):
+        if not ok:
+            finish({"error": "The page did not load"})
+            return
+        QtCore.QTimer.singleShot(wait, lambda: page.runJavaScript(script("preview_audit.js"), lambda v: finish(json.loads(v) if v else {"error": "The page did not answer"})))
+
+    view.loadFinished.connect(loaded)
+    view.setUrl(QtCore.QUrl(url))
+    QtCore.QTimer.singleShot(wait + 9000, app.quit)
+    return app.exec()
 
 
 def main():
-    instance_id = int(sys.argv[1]) if len(sys.argv) > 1 else 1
-    app = QtWidgets.QApplication(sys.argv)
+    app = QtWidgets.QApplication(sys.argv[:1])
     app.setQuitOnLastWindowClosed(False)
-    host = LinuxBrowserHost(instance_id)
+    signal.signal(signal.SIGTERM, lambda *_: app.quit())
+    if len(sys.argv) > 1 and sys.argv[1] == "--audit":
+        url, width, height, wait, png = sys.argv[2:7]
+        sys.exit(audit(app, url, int(width), int(height), int(wait), png))
+    browser = Browser(sys.argv[1] if len(sys.argv) > 1 else "")
 
     def reader():
-        for raw in sys.stdin:
-            line = raw.strip()
-            if not line:
-                continue
+        for line in sys.stdin:
             try:
                 cmd = json.loads(line)
-                if isinstance(cmd, dict):
-                    host.command_received.emit(cmd)
-            except Exception:
+            except ValueError:
                 continue
-        host.command_received.emit({"op": "quit"})
+            if isinstance(cmd, dict):
+                browser.command.emit(cmd)
+        browser.command.emit({"op": "quit"})
 
     threading.Thread(target=reader, daemon=True).start()
-    sys.exit(app.exec())
+    app.exec()
+    browser.close()
+    os._exit(0)
 
 
 if __name__ == "__main__":

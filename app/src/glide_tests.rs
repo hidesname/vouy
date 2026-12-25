@@ -77,7 +77,7 @@ fn run(desk: &mut Fake, mind: &mut Script, task: &str, yes: bool) -> (Outcome, V
         asked.push(q.to_string());
         yes
     })
-    .go(task, &[], mind);
+    .go(task, "", mind);
     (out, asked)
 }
 
@@ -189,6 +189,36 @@ fn it_asks_before_anything_final() {
     let mut mind = Script { plans: vec!["type rm -rf x\nkey return\ndone"], ..Default::default() };
     let (_, asked) = run(&mut desk, &mut mind, "clean up", false);
     assert_eq!((asked.len(), desk.did), (1, vec!["type rm -rf x".to_string()]));
+    // Send shortcuts in mail and chat apps must also ask before running.
+    for (app, title, combo) in [
+        ("Mail", "New Message", "cmd+shift+d"),
+        ("Mail", "New Message", "cmd+return"),
+        ("Outlook", "Re: Lunch", "ctrl+return"),
+        ("Outlook", "Re: Lunch", "alt+s"),
+        ("Thunderbird", "Write: Hello", "ctrl+enter"),
+        ("Slack", "general", "cmd+return"),
+        ("Google Chrome", "Gmail - Compose", "cmd+return"),
+        ("Google Chrome", "Gmail - Compose", "ctrl+return"),
+    ] {
+        let mut desk = Fake {
+            scene: Scene { app: app.into(), title: title.into(), controls: vec![control("AXTextArea", "Body", 1.0)] },
+            ..Default::default()
+        };
+        let plan = Box::leak(format!("key {combo}\ndone").into_boxed_str());
+        let mut mind = Script { plans: vec![plan], ..Default::default() };
+        let (_, asked) = run(&mut desk, &mut mind, "send it", false);
+        assert_eq!(asked.len(), 1, "expected confirm for {combo} in {app} ({title})");
+        assert!(desk.did.is_empty(), "{combo} ran without permission in {app}");
+    }
+    // Non-mail apps like a code editor should not block cmd+shift+d (duplicate line).
+    let mut desk = Fake {
+        scene: Scene { app: "Visual Studio Code".into(), title: "main.rs".into(), controls: vec![control("AXTextArea", "Editor", 1.0)] },
+        ..Default::default()
+    };
+    let mut mind = Script { plans: vec!["key cmd+shift+d\ndone"], ..Default::default() };
+    let (_, asked) = run(&mut desk, &mut mind, "duplicate line", false);
+    assert_eq!(asked.len(), 0);
+    assert_eq!(desk.did, vec!["key cmd+shift+d".to_string()]);
     for word in ["Send", "Delete Forever", "Buy now", "Löschen", "删除", "Pay $20"] {
         assert!(final_word(word), "{word}");
     }
@@ -239,6 +269,74 @@ fn plain_words_are_the_answer() {
     assert_eq!(out.say, "That page is about cats.");
 }
 
+/// A page with a running clock.
+struct Clock(usize, Vec<Control>);
+
+impl Desk for Clock {
+    fn scene(&mut self) -> Result<Scene, String> {
+        self.0 += 1;
+        let mut controls = self.1.clone();
+        controls.push(control("AXStaticText", &format!("12:00:{}", self.0), 90.0));
+        Ok(screen("Safari", controls))
+    }
+    fn act(&mut self, _: &str, _: Value) -> Result<(), String> {
+        Ok(())
+    }
+    fn mouse(&mut self) -> Option<(f64, f64)> {
+        None
+    }
+    fn picture(&mut self) -> Option<String> {
+        None
+    }
+    fn has_app(&mut self, _: &str) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_ticking_clock_does_not_slow_it_down() {
+    let mut desk = Clock(0, (0..40).map(|i| control("AXButton", &format!("Button {i}"), i as f64)).collect());
+    let mut mind = Script { plans: vec!["click 1\nclick 2\nclick 3\nlook", "say There.\ndone"], ..Default::default() };
+    let (stop, start) = (AtomicBool::new(false), Instant::now());
+    let out = Run::new(&mut desk, &stop, &mut |_| {}, &mut |_| true).go("press three", "", &mut mind);
+    assert_eq!((out.steps, out.say.as_str()), (3, "There."));
+    assert!(start.elapsed() < Duration::from_millis(400), "{:?}", start.elapsed());
+}
+
+#[test]
+fn a_long_chat_stays_short_and_keeps_the_newest() {
+    let turn = |i: usize| Said { user: i % 2 == 0, text: format!("turn {i} {}", "word ".repeat(200)), did: vec![format!("open App{i}")] };
+    let chat: Vec<Said> = (0..40).map(turn).collect();
+    let text = memory("They like short mails.", &chat);
+    assert!(text.len() < 6300, "{}", text.len());
+    assert!(text.starts_with("Earlier in this chat: They like short mails.") && text.contains("turn 39") && text.contains("open App39"));
+    assert_eq!((due(&chat), due(&chat[..2])), (36, 0));
+    let mut mind = Script { plans: vec!["They want a trip to Oslo.\nThe hotel is open."], ..Default::default() };
+    assert_eq!(shorten("They like short mails.", &chat[..3], &mut mind).as_deref(), Some("They want a trip to Oslo. The hotel is open."));
+    assert!(mind.asked[0].contains("They like short mails.") && mind.asked[0].contains("turn 2"));
+    assert_eq!(shorten("", &chat[..3], &mut Script::default()), None);
+}
+
+#[test]
+fn it_picks_the_quick_model_of_the_same_provider() {
+    let all: Vec<String> = ["grok/grok-4.7", "grok/grok-4.7-build-fast", "anthropic/claude-haiku-5-5", "openai/gpt-5-mini"].map(String::from).into();
+    assert_eq!(quick("grok/grok-4.7", &all).as_deref(), Some("grok/grok-4.7-build-fast"));
+    assert_eq!(quick("grok/grok-4.7-build-fast", &all), None);
+    assert_eq!(quick("zai/glm-4.6", &all), None);
+    assert_eq!(quick("anthropic/claude-opus-5-6", &all).as_deref(), Some("anthropic/claude-haiku-5-5"));
+}
+
+#[test]
+fn a_model_the_provider_lacks_is_noticed() {
+    assert!(no_such_model("HTTP 404: {\"error\":\"The model 'gpt-6-astra' is not supported.\"}"));
+    assert!(!no_such_model("UnavailableReasoningEffort"));
+    assert!(!no_such_model("HTTP 429: too many requests"));
+    let fake_bad = "grok/__test_missing_model__";
+    assert!(!model_is_missing(fake_bad));
+    remember_missing_model(fake_bad);
+    assert!(model_is_missing(fake_bad));
+}
+
 /// Real models on a pretend computer: `VOUY_BIN=… GLIDE_MODELS=a/b,c/d cargo test glide_with_real -- --ignored --nocapture`
 #[test]
 #[ignore]
@@ -286,7 +384,7 @@ fn glide_with_real_models() {
                 },
                 &mut |_| true,
             )
-            .go(task, &[], &mut Model { id: id.into(), think: false, stop: stop.clone() });
+            .go(task, "", &mut Model { id: id.into(), think: false, stop: stop.clone(), fallback_from: None });
             let pass = good(&desk, &out);
             println!("{} {id} | {task}\n   first step {} ms, all {} ms, {} rounds, {read} in, {wrote} out | {:?} | {:?} {:?}", if pass { "PASS" } else { "FAIL" }, first.unwrap_or(0), start.elapsed().as_millis(), out.rounds, desk.did, out.say, out.error);
         }

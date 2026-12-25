@@ -241,6 +241,7 @@ impl VouyApp {
             let text = join(self.drafts.get(cwd).cloned().or_else(|| crate::db::draft(cwd)).unwrap_or_default());
             self.drafts.insert(cwd.to_string(), text.clone());
             let _ = crate::db::set_draft(cwd, &text);
+            self.composer_files.put(crate::app::ComposerFiles::draft_key(cwd), out.attachments, out.tags);
         }
         cx.notify();
     }

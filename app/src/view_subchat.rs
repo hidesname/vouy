@@ -183,6 +183,32 @@ fn reported_id(output: &str) -> Option<&str> {
     rest.split('"').next().filter(|id| !id.is_empty())
 }
 
+/// The name the engine gives the title a model wrote: "Hero Section" is
+/// "hero-section". `agentSlug` in `src/tools/agent/subagent.zig` does the same.
+fn slug(raw: &str) -> String {
+    let mut out = String::new();
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            if out.is_empty() && c == '_' { continue; }
+            out.push(c.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.truncate(64);
+    let name = out.trim_end_matches('-');
+    if !name.is_empty() || raw.is_ascii() { return name.to_string(); }
+    let hash = raw.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    format!("agent-{:x}", hash as u32)
+}
+
+/// A subagent's name as a title: "hero-section" reads "Hero section".
+fn title(name: &str) -> String {
+    let words = name.split(['-', '_', ' ']).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    let mut chars = words.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
 fn starts_agent(call: &ToolCall) -> Option<&str> {
     let of = |k: &str| call.input[k].as_str().or_else(|| call.input["request"][k].as_str());
     if call.name == "team_ask" || of("action").is_some_and(|a| a != "message") { return None; }
@@ -506,7 +532,7 @@ impl VouyApp {
     pub(crate) fn sub_open_name(&self) -> Option<String> {
         let id = self.sub.open.as_ref()?;
         let chat = self.sub.chats.get(id)?;
-        Some(self.sub_agent(&chat.parent, id).map(|a| a.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| tr("Subagent")))
+        Some(self.sub_agent(&chat.parent, id).map(|a| title(&a.name)).filter(|n| !n.is_empty()).unwrap_or_else(|| tr("Subagent")))
     }
 
     fn sub_now(&self, agent: &Agent) -> String {
@@ -524,8 +550,16 @@ impl VouyApp {
         let list = self.active.as_ref().and_then(|p| self.sub.agents.get(p))?;
         match reported_id(&call.output) {
             Some(id) => Some(list.iter().find(|a| a.id == id).cloned().unwrap_or_else(|| Agent { id: id.into(), name: name.into(), ..Default::default() })),
-            None => list.iter().rev().find(|a| a.name == name).cloned(),
+            None => {
+                let name = slug(name);
+                list.iter().rev().find(|a| a.name == name).cloned()
+            }
         }
+    }
+
+    /// Whether the subagent `call` wrote to still works.
+    pub(crate) fn sub_busy(&self, call: &ToolCall) -> bool {
+        self.sub_called(call).is_some_and(|a| a.working())
     }
 
     /// Each subagent of a task keeps its own fur, in the order they started.
@@ -546,12 +580,12 @@ impl VouyApp {
         let open = !self.open_tools.contains(&key);
         let first = s.items.iter().position(|i| matches!(i, Item::Tool(c) if c.id == calls[0].id)).unwrap_or(0);
         // A second message to the same subagent starts nothing.
-        let again = |c: &ToolCall| starts_agent(c).is_some_and(|n| s.items[..first].iter().any(|i| matches!(i, Item::Tool(b) if starts_agent(b) == Some(n))));
+        let again = |c: &ToolCall| starts_agent(c).is_some_and(|n| s.items[..first].iter().any(|i| matches!(i, Item::Tool(b) if starts_agent(b).is_some_and(|b| slug(b) == slug(n)))));
         let n = calls.len();
         let (verb, object) = if calls.iter().all(|c| c.name == "team_ask") {
             (tr("Asked"), tr("the team"))
         } else if calls.iter().all(|c| again(c)) {
-            (tr("Messaged"), if n == 1 { starts_agent(calls[0]).unwrap_or_default().to_string() } else { crate::tf!("{n} subagents", n = n) })
+            (tr("Messaged"), if n == 1 { title(starts_agent(calls[0]).unwrap_or_default()) } else { crate::tf!("{n} subagents", n = n) })
         } else if n == 1 {
             (tr("Started"), tr("a subagent"))
         } else {
@@ -599,7 +633,7 @@ impl VouyApp {
         let detail = s.details.get(&c.id);
         let field = |k: &str| c.input[k].as_str().or(c.input["request"][k].as_str()).filter(|v| !v.trim().is_empty());
         let task = ["description", "message", "prompt", "task", "instructions"].iter().find_map(|k| field(k)).unwrap_or_default();
-        let name = field("agent").or(field("subagent_type")).or(field("name")).map(str::to_string).unwrap_or_else(|| if c.name == "team_ask" { tr("Team") } else { tr("Subagent") });
+        let name = field("agent").or(field("subagent_type")).or(field("name")).map(title).unwrap_or_else(|| if c.name == "team_ask" { tr("Team") } else { tr("Subagent") });
         let steps: Vec<&ToolCall> = s.items.iter().filter_map(|i| match i {
             Item::Tool(b) if s.details.get(&b.id).is_some_and(|d| d.parent.as_deref() == Some(c.id.as_str())) => Some(b),
             _ => None,
@@ -647,7 +681,7 @@ impl VouyApp {
     fn render_sub_row(&self, key: &str, agent: &Agent, model: Option<String>, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
         let id = agent.id.clone();
-        let name = if agent.name.is_empty() { crate::greet::short_title(&agent.purpose) } else { agent.name.clone() };
+        let name = if agent.name.is_empty() { crate::greet::short_title(&agent.purpose) } else { title(&agent.name) };
         let name = if name.is_empty() { tr("Subagent") } else { name };
         let chat = self.sub.chats.get(&agent.id);
         let time = chat.and_then(|c| c.session.started.filter(|_| agent.working()).map(clock).or(c.took.filter(|_| !agent.working()).map(span)));
@@ -798,5 +832,29 @@ mod tests {
         assert_eq!(reported_id("{\"agent\":\"reviewer\",\"child_id\":\"uN-6\",\"x\":1}"), Some("uN-6"));
         assert_eq!(reported_id("Sent to reviewer"), None);
         assert_eq!((model_label("claude-haiku-5-5"), model_label("gpt-5.5")), ("Claude Haiku 5.5".into(), "GPT-5.5".into()));
+    }
+
+    #[test]
+    fn slug_normalizes_ascii_and_hashes_non_ascii_names() {
+        assert_eq!(slug("Hero Section"), "hero-section");
+        assert_eq!(slug("___Lead_Name"), "lead_name");
+        assert_eq!(slug("  foo---bar!! "), "foo-bar");
+        assert_eq!(slug(""), "");
+        assert_eq!(slug("---"), "");
+        assert_eq!(slug(&"a".repeat(80)), "a".repeat(64));
+        assert_eq!(slug(&format!("{}-b", "a".repeat(63))), "a".repeat(63));
+        let jp = slug("日本語");
+        assert!(jp.starts_with("agent-"));
+        assert_eq!(jp, slug("日本語"));
+        assert_ne!(jp, slug("한국어"));
+    }
+
+    #[test]
+    fn title_formats_subagent_names() {
+        assert_eq!(title("hero-section"), "Hero section");
+        assert_eq!(title("code_review--pass  1"), "Code review pass 1");
+        assert_eq!(title(""), "");
+        assert_eq!(title("---"), "");
+        assert_eq!(title("a"), "A");
     }
 }

@@ -39,6 +39,7 @@ pub fn shutdown() {
     crate::bg_task::stop_all();
     crate::remote_server::stop_tunnel();
     crate::remote_server::stop_local_background();
+    crate::voice::shutdown();
     #[cfg(target_os = "linux")]
     crate::linux_voice::stop_speaking();
     crate::computer::shutdown();

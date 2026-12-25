@@ -586,7 +586,9 @@ pub fn childSystemPrompt(
 ) Allocator.Error![]const u8 {
     const base_prompt = if (profile) |value| try profiles.systemPrompt(alloc, value, base) else base;
     const with_role = try alloc.print(
-        "{s}\n\n<subagent_role>\nYou are the subagent \"{s}\", started by \"{s}\". Do the brief, nothing more. Your last message goes " ++
+        "{s}\n\n<subagent_role>\nYou are the subagent \"{s}\", started by \"{s}\". Do the whole brief, nothing more. " ++
+            "If a detail is missing, look for it, then make the sensible choice, finish and name the choice in your " ++
+            "report: never stop on a question you can settle. Your last message goes " ++
             "to {s} as your report: result, files changed, checks run, what is not done, under 200 words. The user " ++
             "may write here too: answer them. To tell {s} something sooner, call subagent with action " ++
             "\"message\" and agent \"parent\", if you have it. ask_user_question goes to {s}, whose answer comes " ++
@@ -1421,7 +1423,9 @@ test "a child's system prompt names it and who started it, then wraps the run's 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const role: Role = .{ .name = "reviewer", .parent = "main" };
-    const expected_role = "<subagent_role>\nYou are the subagent \"reviewer\", started by \"main\". Do the brief, nothing more. Your last message goes " ++
+    const expected_role = "<subagent_role>\nYou are the subagent \"reviewer\", started by \"main\". Do the whole brief, nothing more. " ++
+            "If a detail is missing, look for it, then make the sensible choice, finish and name the choice in your " ++
+            "report: never stop on a question you can settle. Your last message goes " ++
         "to main as your report: result, files changed, checks run, what is not done, under 200 words. The user " ++
         "may write here too: answer them. To tell main something sooner, call subagent with action " ++
         "\"message\" and agent \"parent\", if you have it. ask_user_question goes to main, whose answer comes " ++

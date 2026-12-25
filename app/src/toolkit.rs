@@ -13,6 +13,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+#[path = "toolkit_code.rs"]
+mod code;
+#[path = "toolkit_design.rs"]
+mod design;
+
 pub const GATEWAY: &str = "app_tools";
 
 /// Name, arguments (`*` marks a needed one) and what it does.
@@ -45,6 +50,17 @@ const MENU: &[(&str, &str, &str)] = &[
     ("font_pair_search", "mood", "distinctive font pairs with CSS"),
     ("motion_preset", "name", "GPU-safe motion snippets; no name lists them"),
     ("generate_icon_svg", "name*, size", "outline SVG icons"),
+    ("design_library", "query | id, file", "607 design skills: search, then read one by id. Read one or two before any new UI"),
+    ("slop_check", "path", "habits that make a UI look generated, with places and fixes; run before calling UI done"),
+    ("design_tokens", "path", "colours, fonts, corners, sizes and DESIGN.md a project already uses"),
+    ("error_trace", "text*", "source around each project line in an error or stack trace"),
+    ("who_uses", "path*", "files that import a file; check before changing what it exports"),
+    ("find_tests", "path*", "tests that cover a file, and how to run them"),
+    ("duplicate_code", "path", "copies of 8 lines or more"),
+    ("api_routes", "path", "HTTP routes with their files"),
+    ("big_files", "path", "longest code files"),
+    ("hotspots", "path, file", "files that change most, or together with `file`"),
+    ("json_diff", "path*, other*", "what differs between two JSON files"),
     ("folio", "action*=create|update|list|delete, id, title, kind=markdown|mdx|code|html|chart|table|spreadsheet|presentation|diagram|diff|3d|media|terminal, content", "a rich document beside the chat"),
     ("whiteboard", "action*=read|edit|new, path, title, add[], change[], remove[], image", "the user's whiteboard; the open one without path. add {id, kind=box|ellipse|text|note, x, y, w, h, text, color, fill}, arrow {from, to: [x,y] or an item id} or pen {points}; change {id, ...}; remove ids. Use it, not file tools: open boards update live"),
     ("attention", "action*=summary|list_tasks|add_task|update_task|toggle_task|delete_task|list_pages|create_page|update_page|delete_page|list_dbs|create_db|add_row|update_row|delete_row, id, db_id, page_id, parent_id, title, name, status, priority=low|medium|high|urgent, due_date, tags, notes, icon, content_md, pinned, view_mode=table|board, columns[], cells[]", "the user's My Attention tasks, pages and databases"),
@@ -138,6 +154,17 @@ pub fn run(name: &str, a: &Value, cwd: &str) -> Result<String, String> {
         "favicon_set" => { need("path")?; favicon_set(&root, &resolve(cwd, need("folder")?)) }
         "color_ramp" => color_ramp(need("color")?),
         "contrast_check" => contrast_check(need("text")?, need("background")?),
+        "design_library" => design::library(at("query"), at("id"), at("file")),
+        "slop_check" => design::slop_check(&root),
+        "design_tokens" => design::design_tokens(&root),
+        "error_trace" => code::error_trace(need("text")?, cwd),
+        "who_uses" => { need("path")?; code::who_uses(&root, cwd) }
+        "find_tests" => { need("path")?; code::find_tests(&root, cwd) }
+        "duplicate_code" => code::duplicate_code(&root),
+        "api_routes" => code::api_routes(&root),
+        "big_files" => code::big_files(&root),
+        "hotspots" => code::hotspots(&root, at("file")),
+        "json_diff" => { need("path")?; code::json_diff(&root, &resolve(cwd, need("other")?)) }
         "notify" => { crate::config::notify(need("title")?, at("message").unwrap_or("")); Ok("Shown.".into()) }
         _ => Err(unknown(name)),
     }
@@ -1028,7 +1055,7 @@ mod tests {
             let r = run(name, &json!({"path": "/vouy-not-there"}), "/vouy-not-there");
             assert!(!r.as_ref().is_err_and(|e| e.contains("There is no tool")), "{name} is not wired");
         }
-        assert!(menu("/").len() < 5_000, "the menu is sent with every request");
+        assert!(menu("/").len() < 6_200, "the menu is sent with every request");
     }
 
     #[test]

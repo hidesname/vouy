@@ -734,6 +734,20 @@ impl VouyApp {
             )
     }
 
+    /// Opens the search with the words around each match.
+    fn search_inside(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        crate::extras::on(crate::extras::SEARCH).then(|| {
+            self.nav_row("search-inside", "search-code", tr("Search in all tasks"), None, false, cx)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    let words = this.search.read(cx).text().to_string();
+                    this.searching = false;
+                    this.search.update(cx, |s, cx| s.clear(cx));
+                    this.search_all(&words, window, cx);
+                }))
+                .into_any_element()
+        })
+    }
+
     fn search_field(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let t = crate::theme::sidebar_palette(cx);
         let close = |this: &mut Self, cx: &mut Context<Self>| {
@@ -774,11 +788,13 @@ impl VouyApp {
         let mut out = vec![];
         if self.searching && !shown(Nav::Search) {
             out.push(self.search_field(cx));
+            out.extend(self.search_inside(cx));
         }
         for (nav, _) in self.side.nav.iter().filter(|(n, on)| *on && n.available()) {
             let nav = *nav;
             if nav == Nav::Search && self.searching {
                 out.push(self.search_field(cx));
+                out.extend(self.search_inside(cx));
                 continue;
             }
             let (ic, label) = nav.look();

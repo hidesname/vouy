@@ -496,9 +496,10 @@ impl VouyApp {
                 }).filter_map(|i| if let Item::Tool(c) = &s.items[*i] { Some(c) } else { None }).collect();
                 out.push(div().pt(px(gap(prev, "agent"))).child(self.render_worked(s, key, open, secs, &calls, cx)).into_any_element());
                 prev = "worked";
-                // Folded, the work leaves only its subagents on show.
+                // Folded, the work leaves only the subagents that still work.
                 for b in bi..until {
-                    if !open && !matches!(blocks[b], Block::Agents(_)) {
+                    let busy = || matches!(&blocks[b], Block::Agents(v) if v.iter().any(|i| matches!(&s.items[*i], Item::Tool(c) if self.sub_busy(c))));
+                    if !open && !busy() {
                         continue;
                     }
                     let kind = kind_of(&blocks[b]);

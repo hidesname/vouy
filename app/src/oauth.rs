@@ -57,7 +57,7 @@ fn decode(s: &str) -> String {
     let mut out = vec![];
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+        if b[i] == b'%' && let Some(Ok(v)) = s.get(i + 1..i + 3).map(|h| u8::from_str_radix(h, 16)) {
             out.push(v);
             i += 3;
         } else {
@@ -241,6 +241,12 @@ mod tests {
         let u = auth_url(51423, "abc", "st");
         assert!(u.starts_with("https://openrouter.ai/auth?callback_url=http%3A%2F%2Flocalhost%3A51423%2Fcallback"));
         assert!(u.contains("code_challenge=abc&code_challenge_method=S256&state=st"));
+    }
+
+    #[test]
+    fn a_broken_escape_is_kept_as_written() {
+        assert_eq!(decode("%aé"), "%aé");
+        assert_eq!(decode("a%2B%2"), "a+%2");
     }
 
     #[test]

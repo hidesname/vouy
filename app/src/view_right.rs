@@ -719,7 +719,70 @@ impl VouyApp {
         }
     }
 
-    fn render_browser_tab(&mut self, _window: &mut Window, urls: Vec<String>, cx: &mut Context<Self>) -> AnyElement {
+    /// On Linux the window draws the page, and hands it the mouse and the keys.
+    #[cfg(target_os = "linux")]
+    fn drawn_page(&mut self, page: gpui::Stateful<gpui::Div>, window: &mut Window, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        use gpui::{CursorStyle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollEvent};
+        use serde_json::json;
+        let next = self.preview_id.and_then(crate::preview::live_image);
+        if self.preview_image.as_ref().map(|i| i.id) != next.as_ref().map(|i| i.id)
+            && let Some(old) = std::mem::replace(&mut self.preview_image, next)
+        {
+            cx.drop_image(old, Some(window));
+        }
+        let Some(id) = self.preview_id else { return page };
+        let at = |this: &Self, p: gpui::Point<Pixels>| {
+            let o = this.preview_bounds.map(|b| b.origin).unwrap_or_default();
+            (f32::from(p.x - o.x), f32::from(p.y - o.y))
+        };
+        let name = |b: MouseButton| match b { MouseButton::Right => "right", MouseButton::Middle => "middle", _ => "left" };
+        let mouse = move |phase: &str, button: &str, (x, y): (f32, f32), count: usize, held: bool, m: gpui::Modifiers| {
+            crate::preview::input(id, json!({"op": "mouse", "phase": phase, "button": button, "x": x, "y": y, "count": count, "held": held, "ctrl": m.control, "shift": m.shift, "alt": m.alt}));
+        };
+        let cursor = match crate::preview::cursor(id).as_str() {
+            "hand" => CursorStyle::PointingHand,
+            "text" => CursorStyle::IBeam,
+            "cross" => CursorStyle::Crosshair,
+            "grab" => CursorStyle::OpenHand,
+            "grabbing" => CursorStyle::ClosedHand,
+            "ew" => CursorStyle::ResizeLeftRight,
+            "ns" => CursorStyle::ResizeUpDown,
+            "no" => CursorStyle::OperationNotAllowed,
+            _ => CursorStyle::Arrow,
+        };
+        let mut page = page.track_focus(&self.preview_focus).key_context("Page").cursor(cursor);
+        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+            page = page
+                .on_mouse_down(button, cx.listener(move |this, e: &MouseDownEvent, window, cx| {
+                    window.focus(&this.preview_focus, cx);
+                    mouse("down", name(button), at(this, e.position), e.click_count, true, e.modifiers);
+                }))
+                .on_mouse_up(button, cx.listener(move |this, e: &MouseUpEvent, _, _| mouse("up", name(button), at(this, e.position), e.click_count, false, e.modifiers)))
+                .on_mouse_up_out(button, cx.listener(move |this, e: &MouseUpEvent, _, _| mouse("up", name(button), at(this, e.position), e.click_count, false, e.modifiers)));
+        }
+        page.on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, _| mouse("move", "left", at(this, e.position), 0, e.pressed_button.is_some(), e.modifiers)))
+            .on_scroll(cx.listener(move |this, e: &ScrollEvent, _, cx| {
+                let ((x, y), d) = (at(this, e.position), e.delta.pixel_delta(px(20.)));
+                crate::preview::input(id, json!({"op": "scroll", "x": x, "y": y, "dx": f32::from(d.x), "dy": f32::from(d.y), "ctrl": e.modifiers.control, "shift": e.modifiers.shift}));
+                cx.stop_propagation();
+            }))
+            .on_key_down(cx.listener(move |_, e: &KeyDownEvent, _, cx| {
+                let (k, m) = (&e.keystroke, e.keystroke.modifiers);
+                if m.control && !m.alt && k.key == "v" {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        crate::preview::input(id, json!({"op": "paste", "text": text}));
+                    }
+                } else {
+                    crate::preview::input(id, json!({"op": "key", "key": k.key, "text": k.key_char, "ctrl": m.control, "shift": m.shift, "alt": m.alt}));
+                }
+                cx.stop_propagation();
+            }))
+            .children(self.preview_image.clone().map(|i| gpui::img(i).size_full().rounded(px(12.)).object_fit(gpui::ObjectFit::Fill)))
+    }
+
+    fn render_browser_tab(&mut self, window: &mut Window, urls: Vec<String>, cx: &mut Context<Self>) -> AnyElement {
+        #[cfg(not(target_os = "linux"))]
+        let _ = window;
         let t = *Theme::get(cx);
         let supported = crate::preview::supported();
         let st = self.preview_state.clone();
@@ -875,61 +938,17 @@ impl VouyApp {
                 .pb(px(12.))
                 .gap(px(8.))
                 .child({
-                    let live_frame = self.preview_id.and_then(crate::preview::live_frame);
-                    let preview_id = self.preview_id;
-                    let bounds_copy = self.preview_bounds;
-                    let loading = st.loading;
-                    div()
+                    let page = div()
                         .id("pv-viewport")
                         .relative()
                         .flex_1()
                         .min_h_0()
                         .overflow_hidden()
                         .rounded(px(12.))
-                        .bg(t.code_bg)
-                        .when(live_frame.is_some(), |d| {
-                            d.cursor_pointer()
-                                .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
-                                    if let (Some(id), Some(b)) = (this.preview_id, this.preview_bounds) {
-                                        let lx = (f32::from(e.position.x) - f32::from(b.origin.x)).max(0.);
-                                        let ly = (f32::from(e.position.y) - f32::from(b.origin.y)).max(0.);
-                                        crate::preview::send_click(id, lx, ly);
-                                        cx.notify();
-                                    }
-                                }))
-                                .on_scroll(cx.listener(move |this, e: &gpui::ScrollEvent, _, cx| {
-                                    if let (Some(id), Some(b)) = (this.preview_id, this.preview_bounds) {
-                                        let lx = (f32::from(e.position.x) - f32::from(b.origin.x)).max(0.);
-                                        let ly = (f32::from(e.position.y) - f32::from(b.origin.y)).max(0.);
-                                        let delta = e.delta.pixel_delta(px(28.));
-                                        crate::preview::send_scroll(id, lx, ly, f32::from(delta.x), f32::from(delta.y));
-                                        cx.notify();
-                                    }
-                                }))
-                        })
-                        .children(live_frame.map(|frame_path| {
-                            gpui::img(frame_path)
-                                .size_full()
-                                .object_fit(gpui::ObjectFit::Fill)
-                                .into_any_element()
-                        }))
-                        .when(cfg!(target_os = "linux") && preview_id.is_some() && bounds_copy.is_some() && loading, |d| {
-                            d.child(
-                                div()
-                                    .absolute()
-                                    .top(px(10.))
-                                    .right(px(10.))
-                                    .px(px(8.))
-                                    .py(px(4.))
-                                    .rounded(px(999.))
-                                    .bg(t.canvas)
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .child(spinner("pv-linux-spin", 11., t.muted))
-                                    .child(div().text_size(px(11.)).text_color(t.muted).child(tr("Loading"))),
-                            )
-                        })
+                        .bg(t.code_bg);
+                    #[cfg(target_os = "linux")]
+                    let page = self.drawn_page(page, window, cx);
+                    page
                         .child(
                             div().absolute().inset_0().child(
                                 canvas(

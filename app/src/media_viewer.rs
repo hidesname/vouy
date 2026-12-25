@@ -173,7 +173,7 @@ fn make_poster(video: &Path, out: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
         // Quick Look makes `<name>.png` in the output folder.
-        let tmp = poster_dir().join(format!("ql-{}", std::process::id()));
+        let tmp = out.with_extension("ql");
         let _ = std::fs::create_dir_all(&tmp);
         let ok = std::process::Command::new("qlmanage")
             .args(["-t", "-s", "640", "-o"])

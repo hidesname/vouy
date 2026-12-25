@@ -16,7 +16,9 @@ pub struct Find {
     pub(super) open: bool,
     pub(super) input: Entity<TextInput>,
     /// The task and message now shown as the match.
-    current: Option<(String, usize)>,
+    pub(super) current: Option<(String, usize)>,
+    /// Shows `current` for a moment without the search field.
+    pub(super) pointed: bool,
     /// Set until the match has been laid out and scrolled to.
     jump: Rc<Cell<bool>>,
 }
@@ -32,7 +34,7 @@ impl Find {
             }
             _ => {}
         });
-        (Self { open: false, input, current: None, jump: Default::default() }, vec![sub])
+        (Self { open: false, input, current: None, pointed: false, jump: Default::default() }, vec![sub])
     }
 }
 
@@ -86,26 +88,31 @@ impl VouyApp {
         let Some(s) = self.session() else { return };
         let id = s.id.clone();
         let current = self.extras.find.current.as_ref().filter(|(sid, _)| *sid == id).map(|(_, i)| *i);
-        // The match can be in a folded turn, or further up than is shown.
-        let next = step(&hits(&s.items, &query), current, back).map(|i| {
-            let user = |it: &Item| matches!(it, Item::User { .. });
-            let turn = s.items[..=i].iter().rposition(user).unwrap_or(0);
-            (i, turn, s.items[turn..].iter().filter(|it| user(it)).count() + 1)
-        });
-        if let Some((_, turn, turns)) = next {
-            let shown = self.shown_turns.entry(id.clone()).or_insert(12);
-            *shown = (*shown).max(turns);
-            self.open_tools.insert(format!("wk-{id}-{turn}"));
-            self.extras.find.jump.set(true);
+        let next = step(&hits(&s.items, &query), current, back);
+        if let Some(i) = next {
+            self.reveal_item(i);
         }
-        self.extras.find.current = next.map(|(i, ..)| (id, i));
+        self.extras.find.current = next.map(|i| (id, i));
         cx.notify();
+    }
+
+    /// Makes sure an item is laid out, and scrolls to it once it is marked. It
+    /// can be in a folded turn, or further up than is shown.
+    pub(super) fn reveal_item(&mut self, i: usize) {
+        let Some(s) = self.session().filter(|s| i < s.items.len()) else { return };
+        let user = |it: &Item| matches!(it, Item::User { .. });
+        let turn = s.items[..=i].iter().rposition(user).unwrap_or(0);
+        let (id, turns) = (s.id.clone(), s.items[turn..].iter().filter(|it| user(it)).count() + 1);
+        let shown = self.shown_turns.entry(id.clone()).or_insert(12);
+        *shown = (*shown).max(turns);
+        self.open_tools.insert(format!("wk-{id}-{turn}"));
+        self.extras.find.jump.set(true);
     }
 
     /// Tints the message that holds the match and scrolls to it once.
     pub fn find_mark(&self, idx: usize, el: AnyElement, cx: &mut Context<Self>) -> AnyElement {
         let find = &self.extras.find;
-        if !find.open || !find.current.as_ref().is_some_and(|(sid, i)| *i == idx && self.active.as_ref() == Some(sid)) {
+        if !(find.open || find.pointed) || !find.current.as_ref().is_some_and(|(sid, i)| *i == idx && self.active.as_ref() == Some(sid)) {
             return el;
         }
         let t = *Theme::get(cx);

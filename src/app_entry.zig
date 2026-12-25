@@ -8,6 +8,7 @@ pub const vouy_embedded = true;
 
 comptime {
     _ = @import("app_ffi.zig");
+    _ = @import("desktop/desktop.zig");
 }
 
 export fn vouy_entry_env(argc: c_int, argv: [*][*:0]c_char, envp: [*:null]?[*:0]c_char) c_int {

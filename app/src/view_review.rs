@@ -1028,7 +1028,7 @@ impl VouyApp {
                 let name = crate::studio::board_title(&Path::new(&r.cwd).join(&f.path).to_string_lossy()).unwrap_or_else(|| f.path.rsplit('/').next().unwrap_or(&f.path).to_string());
                 let picture = match f.thumb {
                     // A little larger than an icon, in the room of one.
-                    Some(_) => gpui::img(Path::new(&r.cwd).join(&f.path)).size(px(20.)).mx(px(-2.)).flex_none().rounded(px(5.)).object_fit(gpui::ObjectFit::Cover).into_any_element(),
+                    Some(_) => gpui::img(crate::pictures::file(Path::new(&r.cwd).join(&f.path), 20., 20., crate::pictures::Fit::Cover)).size(px(20.)).mx(px(-2.)).flex_none().rounded(px(5.)).object_fit(gpui::ObjectFit::Cover).into_any_element(),
                     None => crate::file_icons::mark(&f.path, 16., &t),
                 };
                 let (letter, word, color) = kind_look(f.kind, &t);

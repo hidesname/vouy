@@ -125,6 +125,11 @@ pub struct VouyApp {
     pub preview_url: Entity<TextInput>,
     pub answer_input: Entity<TextInput>,
     pub preview_loaded: String,
+    /// The page's newest picture, where the window draws the page itself.
+    #[cfg(target_os = "linux")]
+    pub(crate) preview_image: Option<std::sync::Arc<gpui::RenderImage>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) preview_focus: gpui::FocusHandle,
     pub preview_bounds: Option<gpui::Bounds<gpui::Pixels>>,
     pub(crate) last_preview_sync: Option<(gpui::Bounds<gpui::Pixels>, std::time::Instant)>,
     pub preview_state: crate::preview::PreviewState,
@@ -213,6 +218,7 @@ pub struct VouyApp {
     pub(crate) drafts: HashMap<String, String>,
     draft_writer: std::sync::mpsc::Sender<(String, String)>,
     pub(crate) inputs: HashMap<String, String>,
+    pub(crate) composer_files: ComposerFiles,
     tx: mpsc::UnboundedSender<(u64, Incoming)>,
     pub(crate) owners: HashMap<u64, String>,
     pub(crate) worktree: crate::view_worktrees::WorktreeUi,
@@ -276,6 +282,52 @@ mod uri_tests {
             assert_eq!(uri, "file:///C:/Users/Derek/a%20b.png");
             assert_eq!(crate::markdown::local_file_path(&uri).as_deref(), Some("C:/Users/Derek/a b.png"));
         }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ComposerFiles(HashMap<String, (Vec<String>, Vec<String>)>);
+
+impl ComposerFiles {
+    pub(crate) fn draft_key(cwd: &str) -> String {
+        format!("draft:{cwd}")
+    }
+
+    pub(crate) fn put(&mut self, key: String, files: Vec<String>, tags: Vec<String>) {
+        if files.is_empty() && tags.is_empty() {
+            return;
+        }
+        let kept = self.0.entry(key).or_default();
+        for (list, more) in [(&mut kept.0, files), (&mut kept.1, tags)] {
+            for item in more {
+                if !list.contains(&item) { list.push(item); }
+            }
+        }
+    }
+
+    pub(crate) fn take(&mut self, key: &str) -> (Vec<String>, Vec<String>) {
+        self.0.remove(key).unwrap_or_default()
+    }
+}
+
+fn editable_text(text: &str) -> String {
+    text.lines().filter(|l| !l.starts_with("📎 ")).collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod composer_files_tests {
+    #[test]
+    fn editing_keeps_lines_and_mentions() {
+        assert_eq!(super::editable_text("@src/main.rs fix this\n\n- one\n- two\n📎 notes.pdf"), "@src/main.rs fix this\n\n- one\n- two");
+    }
+
+    #[test]
+    fn files_wait_with_the_task_they_were_added_to() {
+        let mut kept = super::ComposerFiles::default();
+        kept.put("a".into(), vec!["/a.png".into()], vec!["/plan".into()]);
+        assert_eq!(kept.take("b"), Default::default());
+        assert_eq!(kept.take("a"), (vec!["/a.png".to_string()], vec!["/plan".to_string()]));
+        assert_eq!(kept.take("a"), Default::default());
     }
 }
 
@@ -511,6 +563,10 @@ impl VouyApp {
             shown_turns: Default::default(),
             answer_input,
             preview_loaded: String::new(),
+            #[cfg(target_os = "linux")]
+            preview_image: None,
+            #[cfg(target_os = "linux")]
+            preview_focus: cx.focus_handle(),
             preview_bounds: None,
             last_preview_sync: None,
             preview_state: Default::default(),
@@ -593,6 +649,7 @@ impl VouyApp {
             drafts: HashMap::new(),
             draft_writer: draft_writer(),
             inputs: HashMap::new(),
+            composer_files: Default::default(),
             onboarding: (!crate::config::onboarded()).then_some(0),
             tx,
             owners: HashMap::new(),
@@ -628,26 +685,27 @@ impl VouyApp {
         app.start_draft(cx);
         app.refresh_git(cx);
         std::thread::spawn(crate::tides::ensure_runner);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(windows, target_os = "linux"))]
         cx.spawn(async move |this, cx| {
-            let mut last_ver: u64 = 0;
-            loop {
-                cx.background_executor().timer(std::time::Duration::from_millis(160)).await;
+            use futures::StreamExt;
+            let mut news = crate::preview::news();
+            while news.next().await.is_some() {
+                while news.try_recv().is_ok() {}
                 let cont = this.update(cx, |app, cx| {
                     if app.right_panel
                         && app.right_tab == RightTab::Browser
                         && let Some(id) = app.preview_id
                     {
-                        let ver = crate::preview::frame_version(id);
-                        if ver != last_ver {
-                            last_ver = ver;
-                            app.preview_state = crate::preview::state(id);
-                            app.preview_errors = crate::preview::error_count(id);
-                            if app.preview_console_open {
-                                app.preview_console = crate::preview::console_logs(id);
-                            }
-                            cx.notify();
+                        #[cfg(target_os = "linux")]
+                        if let Some(text) = crate::preview::take_copied(id) {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                         }
+                        app.preview_state = crate::preview::state(id);
+                        app.preview_errors = crate::preview::error_count(id);
+                        if app.preview_console_open {
+                            app.preview_console = crate::preview::console_logs(id);
+                        }
+                        cx.notify();
                     }
                 });
                 if cont.is_err() {
@@ -1001,6 +1059,7 @@ impl VouyApp {
             self.start_draft(cx);
         }
         self.restore_draft(cx);
+        self.restore_files();
         self.refresh_git(cx);
         self.pending_composer_focus = true;
         cx.notify();
@@ -1027,8 +1086,25 @@ impl VouyApp {
         self.new_thread(cx);
     }
 
+    fn files_key(&self) -> String {
+        match &self.active {
+            Some(id) => match self.sessions.get(id) {
+                Some(s) if s.draft => ComposerFiles::draft_key(&s.cwd),
+                _ => id.clone(),
+            },
+            None => ComposerFiles::draft_key(&self.cwd),
+        }
+    }
+
+    fn restore_files(&mut self) {
+        let key = self.files_key();
+        (self.attachments, self.composer_tags) = self.composer_files.take(&key);
+    }
+
     fn stash_input(&mut self, cx: &mut Context<Self>) {
         self.finish_dictation(false, cx);
+        let key = self.files_key();
+        self.composer_files.put(key, std::mem::take(&mut self.attachments), std::mem::take(&mut self.composer_tags));
         let Some(id) = self.active.clone() else { return };
         let text = self.input.read(cx).text().to_string();
         if text.is_empty() {
@@ -1055,6 +1131,7 @@ impl VouyApp {
         self.glide.open = false;
         self.cwd = crate::worktrees::project_of(&t.workspace);
         self.active = Some(t.id.clone());
+        self.restore_files();
         self.scroll = ScrollHandle::new();
         self.smooth_scroll = crate::ui::smooth_scroll::SmoothScroll::new(self.scroll.clone());
         self.scroll.scroll_to_bottom();
@@ -1150,7 +1227,10 @@ impl VouyApp {
                 if app.active.as_ref() == Some(&id) {
                     app.refresh_git(cx);
                     app.scroll.scroll_to_bottom();
-                    if ready && let Some(text) = waiting { app.send(text, cx); }
+                    if ready && waiting.is_some() {
+                        let text = app.input.read(cx).text().to_string();
+                        app.send(text, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -1434,10 +1514,11 @@ impl VouyApp {
                         let (kind, says) = if ok { (Kind::Finished, "Task finished") } else { (Kind::Failed, "Task failed") };
                         crate::notices::tell(kind, &title, &crate::i18n::tr(says), &sid);
                     }
-                    if ok && crate::db::pref("sound").and_then(|v| v.as_bool()).unwrap_or(true) {
+                    if ok && !stopped && crate::db::pref("sound").and_then(|v| v.as_bool()).unwrap_or(true) {
                         std::thread::spawn(crate::config::play_done_sound);
                     }
-                    if let Some(to) = crate::config::imessage_to() {
+                    if stopped {
+                    } else if let Some(to) = crate::config::imessage_to() {
                         let text = crate::config::human_status(&title, ok);
                         let mail_text = text.clone();
                         std::thread::spawn(move || {
@@ -1458,30 +1539,34 @@ impl VouyApp {
                 if app.active.as_deref() == Some(sid.as_str()) {
                     app.pending_composer_focus = true;
                 }
-                if let Some(s) = app.sessions.get_mut(&sid)
-                    && let Some((text, prompt)) = s.queue.pop_front()
-                {
-                    if s.title.as_deref().is_none_or(crate::greet::is_weak_title)
-                        && !crate::memory::contains_secret(&text)
-                    {
-                        let next_title = crate::greet::smart_title(&text, None);
-                        s.title = Some(next_title.clone());
-                        let turns = s.items.iter().filter(|i| matches!(i, Item::User { .. })).count().max(1);
-                        let _ = crate::threads::persist_title(&s.id, &s.cwd, &next_title, crate::threads::now_ms(), turns);
-                    }
-                    s.add_user(text);
-                    s.running = true;
-                    s.started = Some(Instant::now());
-                    s.turn_user = s.items.len().saturating_sub(1);
-                    s.route_tried.clear();
-                    app.start_turn(sid, prompt, cx);
-                }
+                app.start_next_queued(sid, cx);
                 app.sync_awake();
                 app.sync_thread_titles();
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn start_next_queued(&mut self, sid: String, cx: &mut Context<Self>) {
+        if let Some(s) = self.sessions.get_mut(&sid)
+            && let Some((text, prompt)) = s.queue.pop_front()
+        {
+            if s.title.as_deref().is_none_or(crate::greet::is_weak_title)
+                && !crate::memory::contains_secret(&text)
+            {
+                let next_title = crate::greet::smart_title(&text, None);
+                s.title = Some(next_title.clone());
+                let turns = s.items.iter().filter(|i| matches!(i, Item::User { .. })).count().max(1);
+                let _ = crate::threads::persist_title(&s.id, &s.cwd, &next_title, crate::threads::now_ms(), turns);
+            }
+            s.add_user(text);
+            s.running = true;
+            s.started = Some(Instant::now());
+            s.turn_user = s.items.len().saturating_sub(1);
+            s.route_tried.clear();
+            self.start_turn(sid, prompt, cx);
+        }
     }
 
     fn route_retry(&mut self, sid: &str, error: &str, prompt: serde_json::Value, cx: &mut Context<Self>) -> bool {
@@ -1523,12 +1608,19 @@ impl VouyApp {
                     app.checkpoint_end(&sid, cx);
                     if let Some(s) = app.sessions.get_mut(&sid) {
                         s.running = false;
+                        s.recovery = None;
+                        s.close_thoughts();
                         s.items.push(Item::Error(error));
                         if let Some(model) = s.config.iter_mut().find(|c| c.category == "model") {
                             model.current = current;
                         }
                     }
+                    if app.active.as_deref() == Some(sid.as_str()) {
+                        app.pending_composer_focus = true;
+                    }
+                    app.start_next_queued(sid, cx);
                     app.sync_awake();
+                    app.sync_thread_titles();
                 } else {
                     app.start_turn(sid, prompt, cx);
                 }
@@ -1781,7 +1873,7 @@ impl VouyApp {
             let p = item.path.display().to_string();
             if item.path.is_file() && !self.attachments.contains(&p) { self.attachments.push(p); }
         }
-        let text: String = text.lines().filter(|l| !l.starts_with('@') && !l.starts_with("📎 ")).collect::<Vec<_>>().join(" ");
+        let text = editable_text(&text);
         self.input.update(cx, |i, cx| i.set_text(text, cx));
         window.focus(&gpui::Focusable::focus_handle(self.input.read(cx), cx), cx);
         cx.notify();

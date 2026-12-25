@@ -95,6 +95,8 @@ pub static ALL: &[Command] = &[
             a.find_text(arg, cx);
         }
     }),
+    app("messages", "chat", Group::Task, "Go to a message", "", |a, _, window, cx| a.run_extra(crate::extras::MESSAGES, window, cx)),
+    app("waiting", "clock", Group::Task, "Waiting messages", "", |a, _, window, cx| a.run_extra(crate::extras::WAITING, window, cx)),
     app("copy", "copy", Group::Task, "Copy the last reply", "", |a, _, _, cx| {
         let last = a.session().and_then(|s| s.items.iter().rev().find_map(|i| if let crate::session::Item::Agent { text, .. } = i { Some(text.clone()) } else { None }));
         match last {
@@ -187,6 +189,8 @@ pub static ALL: &[Command] = &[
         a.extras_notice(note, cx);
     }),
     app("prompts", "chat", Group::Vouy, "Insert a saved prompt", "", |a, _, window, cx| a.run_extra(crate::extras::PROMPTS, window, cx)),
+    app("search", "search-code", Group::Vouy, "Search in all tasks", "[text]", |a, arg, window, cx| a.search_all(arg, window, cx)),
+    app("today", "calendar", Group::Vouy, "What you did today", "", |a, _, window, cx| a.run_extra(crate::extras::TODAY, window, cx)),
     app("voice", "mic", Group::Vouy, "Speak instead of typing", "", |a, _, _, cx| a.toggle_dictation(crate::i18n::code(), cx)),
     app("pet", "pet", Group::Vouy, "Show or hide Vouy on the desktop", "", |_, _, _, cx| crate::view_pet::flip(cx)),
     app("theme", "s-appearance", Group::Vouy, "Change the colors", "[name]", |a, arg, _, cx| {

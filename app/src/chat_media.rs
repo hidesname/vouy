@@ -148,7 +148,7 @@ impl RenderOnce for MediaCard {
                 .h(px(h))
                 .rounded(px(16.))
                 .overflow_hidden()
-                .child(gpui::img(path).size_full().object_fit(gpui::ObjectFit::Cover));
+                .child(gpui::img(crate::pictures::file(path, w, h, crate::pictures::Fit::Cover)).size_full().object_fit(gpui::ObjectFit::Cover));
         }
 
         if let Some(frame) = frame {
@@ -170,7 +170,9 @@ impl RenderOnce for MediaCard {
                         let b = bounds.get();
                         let x = f32::from(ev.position.x - b.origin.x) / f32::from(b.size.width);
                         let y = f32::from(ev.position.y - b.origin.y) / f32::from(b.size.height);
-                        if x.is_finite() && y.is_finite() { crate::preview::send_click(id, x * 640., y * 360.); }
+                        if x.is_finite() && y.is_finite() { for phase in ["move", "down", "up"] {
+                                crate::preview::input(id, serde_json::json!({"op": "mouse", "phase": phase, "button": "left", "x": x * 640., "y": y * 360.}));
+                            } }
                     })
             } else { viewport };
             return div().id(key).w(px(w)).h(px(h)).rounded(px(16.)).overflow_hidden().child(viewport);
@@ -286,16 +288,11 @@ fn start_video(state: &mut MediaState, source: &Source, window: &Window, cx: &mu
             let mut version = 0;
             let start = std::time::Instant::now();
             loop {
-                cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+                cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
                 let next = preview::frame_version(id);
                 if next == 0 && (version != 0 || start.elapsed().as_secs() >= 8) { break; }
                 if next == version { continue; }
-                let Some(path) = preview::live_frame(id) else { continue };
-                let frame = cx.background_executor().spawn(async move {
-                    let decoded = image::open(path).ok()?;
-                    Some(render_image(decoded.into_rgba8()))
-                }).await;
-                let Some(frame) = frame else { continue };
+                let Some(frame) = preview::live_image(id) else { continue };
                 version = next;
                 if !cx.update(|window, cx| weak.update(cx, |s, cx| {
                     if let Some(old) = s.frame.replace(frame) { cx.drop_image(old, Some(window)); }

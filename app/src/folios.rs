@@ -26,8 +26,34 @@ fn slug(title: &str) -> String {
             out.push('-');
         }
     }
-    let out = out.trim_matches('-').to_string();
-    if out.is_empty() { "folio".into() } else { out.chars().take(48).collect() }
+    let out = out.trim_matches('-');
+    let base = if out.is_empty() { "folio" } else { out };
+    if out.len() <= 48 && !title.chars().any(|c| c.is_alphanumeric() && !c.is_ascii()) {
+        return base.into();
+    }
+    let hash = title.trim().bytes().fold(0x811c_9dc5_u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+    format!("{}-{hash:08x}", base[..base.len().min(39)].trim_end_matches('-'))
+}
+
+fn old_slug(title: &str) -> String {
+    let ascii: String = title.chars().map(|c| if c.is_ascii() { c } else { ' ' }).collect();
+    let words: Vec<String> = ascii.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_ascii_lowercase).collect();
+    let out: String = words.join("-").chars().take(48).collect();
+    if out.is_empty() { "folio".into() } else { out }
+}
+
+fn saved_id(root: &Path, id: &str) -> String {
+    let plain = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if plain && root.join(format!("{id}.json")).is_file() { id.into() } else { slug(id) }
+}
+
+fn id_for_title(root: &Path, title: &str) -> String {
+    let old = old_slug(title);
+    let same = std::fs::read_to_string(root.join(format!("{old}.json")))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .is_some_and(|v| v["title"].as_str() == Some(title.trim()));
+    if same { old } else { slug(title) }
 }
 
 fn now_ms() -> u64 {
@@ -110,7 +136,7 @@ pub fn load_all(scope: &str) -> Vec<Folio> {
 pub fn upsert(scope: &str, id: Option<&str>, title: &str, kind: &str, content: &str) -> Result<Folio, String> {
     let root = dir(scope);
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let fid = id.map(str::trim).filter(|s| !s.is_empty()).map(slug).unwrap_or_else(|| slug(title));
+    let fid = id.map(str::trim).filter(|s| !s.is_empty()).map(|s| saved_id(&root, s)).unwrap_or_else(|| id_for_title(&root, title));
     let file_path = root.join(format!("{fid}.json"));
     let prev_version = std::fs::read_to_string(&file_path)
         .ok()
@@ -139,8 +165,8 @@ pub fn upsert(scope: &str, id: Option<&str>, title: &str, kind: &str, content: &
 }
 
 pub fn remove(scope: &str, id: &str) {
-    let fid = slug(id);
-    let _ = std::fs::remove_file(dir(scope).join(format!("{fid}.json")));
+    let root = dir(scope);
+    let _ = std::fs::remove_file(root.join(format!("{}.json", saved_id(&root, id))));
 }
 
 pub fn export_safe(folio: &Folio, cwd: &str) -> Result<PathBuf, String> {
@@ -337,6 +363,40 @@ mod tests {
         remove(&scope, &f1.id);
         assert!(load_all(&scope).is_empty());
         let _ = std::fs::remove_dir_all(dir(&scope));
+    }
+
+    #[test]
+    fn titles_in_any_script_keep_their_own_file() {
+        let scope = format!("test-script-{}", now_ms());
+        let put = |id: Option<&str>, title: &str| upsert(&scope, id, title, "markdown", title).unwrap();
+        let plan = put(None, "Q3 计划");
+        let budget = put(None, "Q3 预算");
+        put(None, "Привет");
+        put(None, "مرحبا");
+        assert_eq!(load_all(&scope).len(), 4);
+        assert_ne!(plan.id, budget.id);
+        assert_eq!(put(Some(&plan.id), "Q3 计划").version, 2);
+        assert_eq!(put(None, "Q3 计划").version, 3);
+        remove(&scope, &plan.id);
+        assert_eq!(load_all(&scope).len(), 3);
+        let _ = std::fs::remove_dir_all(dir(&scope));
+    }
+
+    #[test]
+    fn folios_saved_under_an_older_id_can_be_updated_and_removed() {
+        let scope = format!("test-old-{}", now_ms());
+        let root = dir(&scope);
+        std::fs::create_dir_all(&root).unwrap();
+        let cut = format!("{}-", "a".repeat(47));
+        for (id, title) in [("folio", "计划"), (cut.as_str(), "Long")] {
+            std::fs::write(root.join(format!("{id}.json")), json!({"id": id, "title": title, "version": 1}).to_string()).unwrap();
+        }
+        assert_eq!(upsert(&scope, None, "计划", "markdown", "new").unwrap().id, "folio");
+        assert_eq!(upsert(&scope, Some(&cut), "Long", "markdown", "new").unwrap().version, 2);
+        remove(&scope, &cut);
+        remove(&scope, "folio");
+        assert!(load_all(&scope).is_empty());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

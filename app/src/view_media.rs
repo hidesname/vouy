@@ -194,7 +194,12 @@ impl VouyApp {
         };
 
         let content: AnyElement = match item.kind {
-            Kind::Image => gpui::img(item.path.clone()).size_full().object_fit(gpui::ObjectFit::Contain).into_any_element(),
+            Kind::Image => {
+                // In steps, so dragging the window's edge doesn't read the file for every size.
+                let room = |v: Pixels| (f32::from(v) / 512.).ceil() * 512.;
+                let view = window.viewport_size();
+                gpui::img(crate::pictures::file(&item.path, room(view.width), room(view.height), crate::pictures::Fit::Contain)).size_full().object_fit(gpui::ObjectFit::Contain).into_any_element()
+            }
             Kind::Video if native_video => div().size_full().relative().child(measure).into_any_element(),
             Kind::Video => {
                 let player = viewer.player.as_ref();
@@ -205,7 +210,7 @@ impl VouyApp {
                     let poster = Self::video_poster(&item.path, cx);
                     let ext = item.path.clone();
                     div().size_full().flex().flex_col().items_center().justify_center().gap(px(16.))
-                        .children(poster.map(|p| gpui::img(p).max_w(px(560.)).max_h(px(315.)).rounded(px(14.)).object_fit(gpui::ObjectFit::Contain)))
+                        .children(poster.map(|p| gpui::img(crate::pictures::file(p, 560., 315., crate::pictures::Fit::Contain)).max_w(px(560.)).max_h(px(315.)).rounded(px(14.)).object_fit(gpui::ObjectFit::Contain)))
                         .child(div().text_size(px(13.5)).text_color(dim).child(if failed {
                             tr("This video format can't be played here.")
                         } else {
@@ -336,12 +341,12 @@ impl VouyApp {
                 .on_click(open);
             match item.kind {
                 Kind::Image => tile
-                    .child(gpui::img(item.path.clone()).size_full().object_fit(gpui::ObjectFit::Cover))
+                    .child(gpui::img(crate::pictures::file(&item.path, w, h, crate::pictures::Fit::Cover)).size_full().object_fit(gpui::ObjectFit::Cover))
                     .into_any_element(),
                 Kind::Video => {
                     let poster = Self::video_poster(&item.path, cx);
                     tile.bg(gpui::hsla(0., 0., 0.08, 1.))
-                        .children(poster.map(|p| gpui::img(p).size_full().object_fit(gpui::ObjectFit::Cover)))
+                        .children(poster.map(|p| gpui::img(crate::pictures::file(p, w, h, crate::pictures::Fit::Cover)).size_full().object_fit(gpui::ObjectFit::Cover)))
                         .child(
                             div().absolute().inset_0().flex().items_center().justify_center().child(
                                 div().size(px(40.)).rounded_full().bg(gpui::hsla(0., 0., 0., 0.5)).flex().items_center().justify_center()

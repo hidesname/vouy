@@ -51,8 +51,25 @@ PLIST
     # Synced folders such as Desktop tag files in a way codesign refuses, so sign a clean copy.
     CLEAN="$(mktemp -d)/Vouy.app"
     ditto --norsrc --noextattr --noacl "$BUNDLE" "$CLEAN"
-    codesign --force --deep --sign - "$CLEAN"
-    codesign --verify --deep "$CLEAN"
+    SIGN_ID="${MACOS_SIGN_IDENTITY:-}"
+    if [ -z "$SIGN_ID" ]; then
+      SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"Developer ID Application: \([^"]*\)".*/Developer ID Application: \1/p' | head -n1 || true)"
+    fi
+    if [ -z "$SIGN_ID" ]; then
+      SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"Apple Development: \([^"]*\)".*/Apple Development: \1/p' | head -n1 || true)"
+    fi
+    if [ -n "$SIGN_ID" ]; then
+      echo "Signing with identity: $SIGN_ID"
+      if [[ "$SIGN_ID" == "Developer ID Application:"* ]]; then
+        codesign --force --deep --options runtime --timestamp --sign "$SIGN_ID" "$CLEAN"
+      else
+        codesign --force --deep --sign "$SIGN_ID" "$CLEAN"
+      fi
+    else
+      echo "Warning: no signing identity found; using ad-hoc signature (macOS permissions will reset on update)"
+      codesign --force --deep --sign - "$CLEAN"
+    fi
+    codesign --verify --deep --strict "$CLEAN"
     rm -rf "$BUNDLE"
     ditto "$CLEAN" "$BUNDLE"
     rm -rf "$(dirname "$CLEAN")"

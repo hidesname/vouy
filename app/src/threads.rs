@@ -572,6 +572,20 @@ pub fn set_archived(ids: &[String], archive: bool) -> Result<HashSet<String>, St
     Ok(set)
 }
 
+fn said(line: &str, query: &str) -> bool {
+    if !(line.contains("\"type\":\"user\"") || line.contains("\"type\":\"assistant\"")) {
+        return false;
+    }
+    let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else { return false };
+    let Some(text) = record["data"]["text"].as_str() else { return false };
+    let text = match record["type"].as_str() {
+        Some("user") => visible_prompt(text),
+        Some("assistant") => text,
+        _ => return false,
+    };
+    text.to_lowercase().contains(query)
+}
+
 pub fn search_content(query: &str) -> std::collections::HashSet<String> {
     let mut hits = std::collections::HashSet::new();
     let q = query.to_lowercase();
@@ -582,10 +596,7 @@ pub fn search_content(query: &str) -> std::collections::HashSet<String> {
         use std::io::BufRead;
         let Ok(file) = std::fs::File::open(&log) else { continue };
         for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
-            if !(line.contains("\"type\":\"user\"") || line.contains("\"type\":\"assistant\"")) {
-                continue;
-            }
-            if line.to_lowercase().contains(&q) {
+            if said(&line, &q) {
                 hits.insert(e.file_name().to_string_lossy().to_string());
                 break;
             }
@@ -683,6 +694,17 @@ pub fn ago(ms: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn search_reads_what_was_said_not_how_it_is_stored() {
+        let line = |kind: &str, text: &str| serde_json::json!({"type": kind, "data": {"text": text}}).to_string();
+        for word in ["text", "type", "user", "data"] {
+            assert!(!super::said(&line("user", "Hello"), word), "{word}");
+        }
+        assert!(super::said(&line("user", r"Open C:\Users\Ann"), r"c:\users"));
+        assert!(super::said(&line("assistant", "He said \"yes\""), "said \"yes\""));
+        assert!(!super::said(&line("tool", "Hello"), "hello"));
+    }
+
     use super::*;
 
     #[test]

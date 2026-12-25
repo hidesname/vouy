@@ -68,11 +68,14 @@ fn main() {
                     println!("cargo:warning=could not embed the Windows icon: {e}");
                 }
             }
-            for lib in ["ws2_32", "advapi32", "kernel32", "ntdll", "userenv", "crypt32", "bcrypt", "ole32", "shell32"] {
+            for lib in ["ws2_32", "advapi32", "kernel32", "ntdll", "userenv", "crypt32", "bcrypt", "ole32", "shell32", "user32", "gdi32", "oleaut32", "dwmapi", "shcore"] {
                 println!("cargo:rustc-link-lib={lib}");
             }
         }
         "macos" => {
+            for framework in ["CoreFoundation", "ApplicationServices", "Carbon", "CoreServices"] {
+                println!("cargo:rustc-link-lib=framework={framework}");
+            }
             build_apple_fm(&manifest);
             build_apple_preview(&manifest);
         }
@@ -84,6 +87,7 @@ fn build_apple_preview(manifest: &PathBuf) {
     println!("cargo:rerun-if-changed=apple/preview.swift");
     println!("cargo:rerun-if-changed=apple/glide_hud.swift");
     println!("cargo:rerun-if-changed=apple/pet.swift");
+    println!("cargo:rerun-if-changed=apple/voice.swift");
     println!("cargo:rerun-if-changed=apple/window_glass.swift");
     println!("cargo:rerun-if-changed=apple/objc_try.m");
     let query = |program: &str, args: &[&str]| -> Option<String> {
@@ -115,6 +119,7 @@ fn build_apple_preview(manifest: &PathBuf) {
         .arg(&source)
         .arg(&glide_source)
         .arg(manifest.join("apple/pet.swift"))
+        .arg(manifest.join("apple/voice.swift"))
         .arg(manifest.join("apple/window_glass.swift"))
         .arg("-o")
         .arg(out.join("libvouypreview.a"))
