@@ -196,8 +196,19 @@ jobs:
           node scripts/check-release.mjs app/dist/Vouy.app
       - name: Package DMG
         run: |
-          set -e
-          hdiutil create -quiet -volname "Vouy" -srcfolder app/dist/Vouy.app -ov -format UDZO app/dist/Vouy-macos-arm64.dmg
+          set -euo pipefail
+          DMG_SRC="$(mktemp -d)"
+          trap 'rm -rf "$DMG_SRC"' EXIT
+          ditto --norsrc --noextattr --noacl app/dist/Vouy.app "$DMG_SRC/Vouy.app"
+          for attempt in 1 2 3; do
+            rm -f app/dist/Vouy-macos-arm64.dmg
+            if hdiutil create -volname "Vouy" -srcfolder "$DMG_SRC" -ov -format UDZO app/dist/Vouy-macos-arm64.dmg; then
+              exit 0
+            fi
+            echo "hdiutil attempt $attempt failed, retrying in 5s..."
+            sleep 5
+          done
+          exit 1
       - name: Clean up signing keychain
         if: always()
         run: |

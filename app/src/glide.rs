@@ -1017,6 +1017,12 @@ fn no_such_model(error: &str) -> bool {
     low.contains("model") && ["404", "not supported", "not found", "does not exist", "not available", "unknown model"].iter().any(|w| low.contains(w))
 }
 
+/// The selected model cannot accept image inputs (e.g. a subscription model whose catalog lacks vision).
+pub fn no_image_support(error: &str) -> bool {
+    let low = error.to_lowercase();
+    ["subscriptionnativeimageunavailable", "modelimagecapabilityunavailable", "image prompts are unavailable"].iter().any(|w| low.contains(w))
+}
+
 /// Splits streamed text into lines.
 struct Lines<'a> {
     rest: String,
@@ -1166,6 +1172,8 @@ impl Model {
 impl Mind for Model {
     fn plan(&mut self, system: &str, prompt: &str, picture: Option<&str>, line: &mut dyn FnMut(&str) -> bool) -> Result<(u64, u64), String> {
         let mut lines = Lines { rest: String::new(), seen: 0, open: true, line };
+        let mut picture = picture;
+        let mut prompt_owned: Option<String> = None;
         if let Some(name) = self.id.strip_prefix("ollama/").or_else(|| self.id.strip_prefix("ollama-local/")) {
             let used = self.ollama(name, system, prompt, picture, &mut lines)?;
             lines.end();
@@ -1178,8 +1186,13 @@ impl Mind for Model {
             self.id.clear();
         }
         if self.think {
-            match self.engine("high", system, prompt, picture, &mut lines) {
+            let cur_prompt = prompt_owned.as_deref().unwrap_or(prompt);
+            match self.engine("high", system, cur_prompt, picture, &mut lines) {
                 Err(e) if e == "UnavailableReasoningEffort" => {}
+                Err(e) if no_image_support(&e) && picture.is_some() && lines.seen == 0 => {
+                    picture = None;
+                    prompt_owned = Some(format!("{prompt}\n(This model cannot view screenshots. Work with the list.)"));
+                }
                 Err(e) if no_such_model(&e) && !self.id.is_empty() && lines.seen == 0 => {
                     remember_missing_model(&self.id);
                     if self.fallback_from.is_none() {
@@ -1195,8 +1208,13 @@ impl Mind for Model {
         }
         let mut at = efforts().lock().map(|k| k.get(&self.id).copied().unwrap_or(0)).unwrap_or(0);
         loop {
-            match self.engine(EFFORTS[at], system, prompt, picture, &mut lines) {
+            let cur_prompt = prompt_owned.as_deref().unwrap_or(prompt);
+            match self.engine(EFFORTS[at], system, cur_prompt, picture, &mut lines) {
                 Err(e) if e == "UnavailableReasoningEffort" && at + 1 < EFFORTS.len() => at += 1,
+                Err(e) if no_image_support(&e) && picture.is_some() && lines.seen == 0 => {
+                    picture = None;
+                    prompt_owned = Some(format!("{prompt}\n(This model cannot view screenshots. Work with the list.)"));
+                }
                 // The saved model can belong to another provider. Vouy's own choice works.
                 Err(e) if no_such_model(&e) && !self.id.is_empty() && lines.seen == 0 => {
                     remember_missing_model(&self.id);

@@ -390,3 +390,11 @@ fn glide_with_real_models() {
         }
     }
 }
+
+#[test]
+fn a_model_without_image_support_is_noticed() {
+    assert!(no_image_support("SubscriptionNativeImageUnavailable"));
+    assert!(no_image_support("error.ModelImageCapabilityUnavailable"));
+    assert!(no_image_support("Image prompts are unavailable for the selected model"));
+    assert!(!no_image_support("404 model not found"));
+}
