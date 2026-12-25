@@ -52,6 +52,7 @@ pub struct TextInput {
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
     masked: bool,
+    submits_empty: bool,
     scroll_x: Pixels,
     colored: Option<fn(&str) -> Vec<Range<usize>>>,
     caret_since: std::time::Instant,
@@ -140,6 +141,7 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
             masked: false,
+            submits_empty: false,
             scroll_x: px(0.),
             colored: None,
             caret_since: std::time::Instant::now(),
@@ -171,6 +173,21 @@ impl TextInput {
     pub fn masked(mut self) -> Self {
         self.masked = true;
         self
+    }
+
+    pub fn submits_empty(mut self) -> Self {
+        self.submits_empty = true;
+        self
+    }
+
+    pub fn tab_stop(mut self) -> Self {
+        self.focus_handle = self.focus_handle.clone().tab_stop(true);
+        self
+    }
+
+    pub fn set_placeholder(&mut self, placeholder: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.placeholder = placeholder.into();
+        cx.notify();
     }
 
     pub fn selection(&self) -> std::ops::Range<usize> {
@@ -222,7 +239,7 @@ impl TextInput {
 
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
         let text = self.content.trim().to_string();
-        if !text.is_empty() {
+        if !text.is_empty() || self.submits_empty {
             cx.emit(InputEvent::Submit(text));
         }
     }
@@ -489,7 +506,8 @@ impl TextInput {
         let Some(bounds) = self.last_bounds else { return 0 };
         let row = ((position.y - bounds.top()) / px(22.)) as usize;
         let Some((start, line)) = self.last_layout.get(row).or_else(|| self.last_layout.last()) else { return 0 };
-        (*start + line.closest_index_for_x(position.x - bounds.left() + self.scroll_x)).min(self.content.len())
+        let at = (*start + line.closest_index_for_x(position.x - bounds.left() + self.scroll_x)).min(self.content.len());
+        (0..=at).rev().find(|at| self.content.is_char_boundary(*at)).unwrap_or(0)
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {

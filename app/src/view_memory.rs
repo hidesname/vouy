@@ -195,40 +195,7 @@ impl VouyApp {
         if !self.sessions.get(id).is_some_and(|s| !s.running) || !self.memory_ui.outdated.remove(id) {
             return false;
         }
-        let Some(s) = self.sessions.get(id).filter(|s| (s.loaded || s.draft) && s.engine.memory_stale()) else { return false };
-        let draft = s.draft && s.items.is_empty();
-        if draft {
-            self.reset_draft(cx);
-        } else {
-            let Some(thread) = self.projects.iter().flat_map(|p| p.threads.iter()).find(|t| t.id == id).cloned() else { return false };
-            if let Some(old) = self.sessions.remove(id) {
-                self.owners.remove(&old.engine.key);
-            }
-            self.open(&thread, cx);
-        }
-        let (id, cwd, mut then) = (id.to_string(), self.cwd.clone(), Some(then));
-        cx.spawn(async move |this, cx| {
-            for _ in 0..300 {
-                cx.background_executor().timer(Duration::from_millis(100)).await;
-                let done = this.update(cx, |app, cx| {
-                    // The person moved on to something else, or the task didn't come back.
-                    let here = if draft { app.cwd == cwd && app.session().is_none_or(|s| s.draft) } else { app.active.as_deref() == Some(id.as_str()) };
-                    if !here || app.engine_error.is_some() {
-                        return true;
-                    }
-                    let ready = app.session().is_some_and(|s| s.loaded);
-                    if ready && let Some(then) = then.take() {
-                        then(app, cx);
-                    }
-                    ready
-                });
-                if done.unwrap_or(true) {
-                    return;
-                }
-            }
-        })
-        .detach();
-        true
+        self.sessions.get(id).is_some_and(|s| s.engine.memory_stale()) && self.on_fresh_engine(id, cx, then)
     }
 
     pub fn render_memory_tab(&self, cx: &mut Context<Self>) -> AnyElement {

@@ -112,7 +112,7 @@ pub(crate) fn tile(name: &str, size: f32) -> gpui::Div {
 }
 
 /// A form over the page. A click beside it closes it.
-pub(crate) fn sheet(id: &'static str, title: String, body: impl IntoElement, foot: impl IntoElement, close: impl Fn(&mut VouyApp, &mut Context<VouyApp>) + Clone + 'static, cx: &mut Context<VouyApp>) -> AnyElement {
+pub(crate) fn sheet(id: &'static str, title: String, scroll: Option<&gpui::ScrollHandle>, body: impl IntoElement, foot: impl IntoElement, close: impl Fn(&mut VouyApp, &mut Context<VouyApp>) + Clone + 'static, cx: &mut Context<VouyApp>) -> AnyElement {
     let t = *Theme::get(cx);
     let (beside, cross) = (close.clone(), close);
     let card = div()
@@ -138,7 +138,7 @@ pub(crate) fn sheet(id: &'static str, title: String, body: impl IntoElement, foo
                 .child(div().flex_1().min_w_0().truncate().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(title))
                 .child(icon_button("sheet-close", "close", 14., cx, cx.listener(move |this, _, _, cx| cross(this, cx)))),
         )
-        .child(div().id("sheet-body").flex_1().min_h_0().overflow_y_scroll().px(px(22.)).pb(px(8.)).child(body))
+        .child(div().id("sheet-body").flex_1().min_h_0().overflow_y_scroll().when_some(scroll, |d, scroll| d.track_scroll(scroll)).px(px(22.)).pb(px(8.)).child(body))
         .child(div().flex_none().px(px(22.)).pt(px(8.)).pb(px(18.)).child(foot));
     div()
         .id("sheet-back")
@@ -400,7 +400,7 @@ impl VouyApp {
                     this.submit_tide(cx);
                 }
             })));
-        sheet("tide-sheet", tr("New Tide"), body, foot, |this, cx| this.close_tide_form(cx), cx)
+        sheet("tide-sheet", tr("New Tide"), None, body, foot, |this, cx| this.close_tide_form(cx), cx)
     }
 
     /// A choice in the sentence, with its menu above it.

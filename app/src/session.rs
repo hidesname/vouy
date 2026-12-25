@@ -327,6 +327,7 @@ pub struct Session {
     pub recovery: Option<String>,
     pub queue: std::collections::VecDeque<(String, serde_json::Value)>,
     pub route_tried: Vec<String>,
+    pub model_asked: Option<String>,
     pub plan: Vec<PlanEntry>,
     pub turn_user: usize,
     pub turn_secs: std::collections::HashMap<usize, u64>,
@@ -449,7 +450,7 @@ impl Session {
     }
 
     pub fn new(id: String, cwd: String, title: Option<String>, engine: Arc<Engine>) -> Self {
-        Self { id, cwd, title, items: vec![], running: false, loaded: false, config: vec![], usage: None, engine, permission: None, started: None, draft: false, commands: vec![], plan: vec![], turn_user: 0, turn_secs: Default::default(), preview_url: None, recovery: None, queue: Default::default(), route_tried: vec![], details: Default::default(), cli: None, step: None, rev: 0, stats: Default::default() }
+        Self { id, cwd, title, items: vec![], running: false, loaded: false, config: vec![], usage: None, engine, permission: None, started: None, draft: false, commands: vec![], plan: vec![], turn_user: 0, turn_secs: Default::default(), preview_url: None, recovery: None, queue: Default::default(), route_tried: vec![], model_asked: None, details: Default::default(), cli: None, step: None, rev: 0, stats: Default::default() }
     }
 
     pub fn edited_files(&self) -> Vec<EditedFile> {

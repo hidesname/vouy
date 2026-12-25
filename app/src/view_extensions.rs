@@ -854,6 +854,9 @@ impl VouyApp {
         self.ext.open = true;
         self.ext.tab = tab;
         self.ext.status = None;
+        if self.prefs.form.open {
+            self.close_provider_form(cx);
+        }
         if !self.sidebar {
             self.toggle_sidebar(cx);
         }

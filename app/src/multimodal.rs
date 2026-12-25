@@ -113,7 +113,14 @@ fn provider_api_key(provider: &str) -> Option<String> {
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(Value::Null);
-    if let Some(k) = keys[provider].as_str().filter(|s| !s.trim().is_empty()) {
+    let vendor = match provider {
+        "openai" => Some("api.openai.com"),
+        "openrouter" => Some("openrouter.ai"),
+        "xai" => Some("api.x.ai"),
+        _ => None,
+    };
+    let for_vendor = vendor.is_none_or(|host| crate::config::at_vendor(provider, host));
+    if let Some(k) = keys[provider].as_str().filter(|s| for_vendor && !s.trim().is_empty()) {
         return Some(k.to_string());
     }
     let env_name = match provider {

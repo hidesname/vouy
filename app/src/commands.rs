@@ -162,6 +162,10 @@ pub static ALL: &[Command] = &[
     app("effort", "gauge", Group::Model, "Change how long it thinks", "[level]", |a, arg, _, cx| a.setting_or_menu("effort", arg, cx)),
     app("mode", "hand", Group::Model, "Choose what Vouy may do without asking", "[ask or full]", |a, arg, _, cx| a.setting_or_menu("mode", arg, cx)),
     app("providers", "plug", Group::Model, "Connect a provider", "", |a, _, _, cx| a.show_settings(Section::Providers, cx)),
+    app("add-provider", "plus", Group::Model, "Add a custom provider", "", |a, _, _, cx| {
+        a.show_settings(Section::Providers, cx);
+        a.open_provider_form(None, cx);
+    }),
     // Around Vouy
     Command {
         name: "tide",

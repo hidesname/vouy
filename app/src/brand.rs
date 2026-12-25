@@ -114,8 +114,12 @@ pub fn icon_path(name: &str) -> String {
     format!("providers/{name}")
 }
 
+pub fn last_part(id: &str) -> &str {
+    id.rsplit('/').next().unwrap_or(id)
+}
+
 pub fn model_name(id: &str) -> String {
-    let id = id.rsplit('/').next().unwrap_or(id);
+    let id = last_part(id);
     let words: Vec<String> = id
         .split(['-', '_', ':', ' '])
         .filter(|w| !w.is_empty())

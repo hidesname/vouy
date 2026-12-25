@@ -23,6 +23,7 @@ pub struct Provider {
     pub base_url: Option<String>,
     pub protocol: Option<String>,
     pub model: Option<String>,
+    pub models: Vec<String>,
     pub login: Option<&'static str>,
     pub oauth: bool,
 }
@@ -32,7 +33,11 @@ const BUILTIN: [(&str, &str, &str, &str); 2] = [
     ("codex", "ChatGPT", "codex", "chatgpt"),
 ];
 
-pub const PROTOCOLS: [(&str, &str); 3] = [("openai-chat-completions", "OpenAI compatible"), ("anthropic-messages", "Anthropic"), ("openai-responses", "OpenAI Responses")];
+const CHAT: &str = "openai-chat-completions";
+const MESSAGES: &str = "anthropic-messages";
+const RESPONSES: &str = "openai-responses";
+
+pub const PROTOCOLS: [(&str, &str); 3] = [(CHAT, "OpenAI compatible"), (MESSAGES, "Anthropic"), (RESPONSES, "OpenAI Responses")];
 
 pub fn dir() -> PathBuf {
     dirs::home_dir().unwrap_or_default().join(".vouy")
@@ -158,16 +163,12 @@ pub fn add_mimo(g: crate::mimo::Granted) -> Result<(), String> {
 }
 
 pub fn add_ollama_cloud() -> Result<(), String> {
-    let mut s = settings();
-    obj(&mut s, "providers").insert(crate::ollama_cloud::NAME.into(), crate::ollama_cloud::settings_entry());
-    save_settings(&s)?;
+    add_account(crate::ollama_cloud::NAME, crate::ollama_cloud::settings_entry(), None)?;
     save_key(crate::ollama_cloud::NAME, "signed-in")
 }
 
 pub fn add_kimi() -> Result<(), String> {
-    let mut s = settings();
-    obj(&mut s, "providers").insert(crate::kimi::NAME.into(), crate::kimi::settings_entry());
-    save_settings(&s)?;
+    add_account(crate::kimi::NAME, crate::kimi::settings_entry(), None)?;
     save_key(crate::kimi::NAME, "signed-in")
 }
 
@@ -180,17 +181,44 @@ pub fn heal_copilot(live: Option<(&str, &[(String, Value)])>) {
 }
 
 pub fn add_copilot(token: &str) -> Result<(), String> {
-    let mut s = settings();
-    obj(&mut s, "providers").insert(crate::copilot::NAME.into(), crate::copilot::settings_entry());
-    obj(&mut s, "models").insert(crate::copilot::NAME.into(), json!(crate::copilot::AUTO));
-    save_settings(&s)?;
+    add_account(crate::copilot::NAME, crate::copilot::settings_entry(), Some(crate::copilot::AUTO))?;
     let _ = std::fs::remove_file(dir().join("copilot-token.json"));
     save_key(crate::copilot::NAME, token)
+}
+
+fn add_account(name: &str, entry: Value, model: Option<&str>) -> Result<(), String> {
+    let mut s = settings_to_change()?;
+    check_room(&s, name)?;
+    obj(&mut s, "providers").insert(name.into(), entry);
+    if let Some(model) = model {
+        obj(&mut s, "models").insert(name.into(), json!(model));
+    }
+    check_size(&s)?;
+    save_settings(&s)
 }
 
 fn settings() -> Value {
     let v = read(&dir().join("settings.json"));
     if v.is_object() { v } else { json!({"models": {}, "providers": {}}) }
+}
+
+pub fn provider_entries() -> Value {
+    settings()["providers"].clone()
+}
+
+fn settings_to_change() -> Result<Value, String> {
+    match std::fs::read_to_string(dir().join("settings.json")) {
+        Ok(text) => settings_from(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => settings_from(""),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn settings_from(text: &str) -> Result<Value, String> {
+    if text.trim().is_empty() {
+        return Ok(json!({"models": {}, "providers": {}}));
+    }
+    serde_json::from_str(text).ok().filter(Value::is_object).ok_or_else(|| "The file settings.json has a mistake in it. Fix it, then try again.".into())
 }
 
 fn save_settings(v: &Value) -> Result<(), String> {
@@ -235,6 +263,7 @@ pub fn providers() -> (Option<String>, Vec<Provider>) {
             base_url: None,
             protocol: None,
             model: model(name),
+            models: vec![],
             login: Some(login),
             oauth: false,
         });
@@ -258,6 +287,7 @@ pub fn providers() -> (Option<String>, Vec<Provider>) {
                 base_url: p["base_url"].as_str().map(str::to_string),
                 protocol: p["protocol"].as_str().map(str::to_string),
                 model: model(name),
+                models: picked_models(p).unwrap_or_default(),
                 login: None,
                 oauth,
             });
@@ -266,11 +296,17 @@ pub fn providers() -> (Option<String>, Vec<Provider>) {
     (s["provider"].as_str().map(str::to_string), out)
 }
 
+pub fn check_key(key: &str) -> Result<(), String> {
+    let sendable = key.trim().bytes().all(|b| b.is_ascii_graphic());
+    if sendable { Ok(()) } else { Err("The API key has a space or special character in it. Copy it again.".into()) }
+}
+
 pub fn save_key(name: &str, key: &str) -> Result<(), String> {
     let key = key.trim();
     if key.is_empty() {
         return Err("The key is empty".into());
     }
+    check_key(key)?;
     let mut k = keys();
     k.insert(name.into(), json!(key));
     save_keys(k)?;
@@ -290,6 +326,10 @@ pub fn auth_helper_executable() -> String {
         .unwrap_or_else(|| std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "vouy".into()))
 }
 
+fn helper_is_gone(command: &Value, exe: &str) -> bool {
+    command[0].as_str() != Some(exe) && !command[0].as_str().is_some_and(|old| Path::new(old).is_file())
+}
+
 pub fn share_saved_keys() {
     let exe = auth_helper_executable();
     if cfg!(target_os = "macos") && !exe.contains(".app/Contents/MacOS/") {
@@ -301,7 +341,7 @@ pub fn share_saved_keys() {
     let mut changed = false;
     for name in names {
         if let Some(p) = providers.get_mut(&name) {
-            let stale = p["auth"]["type"].as_str() == Some("command") && p["auth"]["command"].get(1).and_then(|v| v.as_str()) == Some("provider-key") && p["auth"]["command"][0].as_str() != Some(exe.as_str());
+            let stale = p["auth"]["type"].as_str() == Some("command") && p["auth"]["command"].get(1).and_then(|v| v.as_str()) == Some("provider-key") && helper_is_gone(&p["auth"]["command"], &exe);
             if p["auth"]["type"].as_str() == Some("bearer") || stale {
                 p["auth"] = shared_auth(&name);
                 changed = true;
@@ -312,7 +352,7 @@ pub fn share_saved_keys() {
         let helper = p["auth"]["command"].get(1).and_then(|v| v.as_str());
         if p["auth"]["type"].as_str() == Some("command")
             && matches!(helper, Some("copilot-token" | "kimi-token"))
-            && p["auth"]["command"][0].as_str() != Some(exe.as_str())
+            && helper_is_gone(&p["auth"]["command"], &exe)
         {
             p["auth"]["command"][0] = json!(exe);
             changed = true;
@@ -374,12 +414,21 @@ fn openai_reasoning_efforts(include_xhigh: bool) -> Value {
     }
 }
 
-fn anthropic_reasoning_efforts() -> Value {
-    json!({
-        "low": {"thinking": {"type": "enabled", "budget_tokens": 2048}},
-        "medium": {"thinking": {"type": "enabled", "budget_tokens": 8192}},
-        "high": {"thinking": {"type": "enabled", "budget_tokens": 16384}},
-        "max": {"thinking": {"type": "enabled", "budget_tokens": 32768}}
+fn thinking_budgets(reply_limit: u64) -> Value {
+    let level = |tokens: u64| json!({"thinking": {"type": "enabled", "budget_tokens": tokens}});
+    let budgets = if reply_limit > 32768 { vec![("low", 2048), ("medium", 8192), ("high", 16384), ("max", 32768)] } else { vec![("low", 2048), ("medium", 6144), ("high", 12288)] };
+    let fitting = budgets.into_iter().filter(|(_, tokens)| *tokens < reply_limit).map(|(name, tokens)| (name.to_string(), level(tokens)));
+    let levels: Map<_, _> = std::iter::once(("none".to_string(), json!({}))).chain(fitting).collect();
+    if levels.len() > 1 { levels.into() } else { json!({}) }
+}
+
+fn budgets_we_wrote(levels: &Value) -> bool {
+    [16384, 64000].into_iter().map(thinking_budgets).any(|ours| {
+        let mut older = ours.clone();
+        if let Some(older) = older.as_object_mut() {
+            older.remove("none");
+        }
+        *levels == ours || *levels == older
     })
 }
 
@@ -402,7 +451,8 @@ fn deepseek_reasoning_efforts() -> Value {
 
 fn provider_model_profile(name: &str, protocol: &str) -> (Value, Map<String, Value>) {
     let mut meta = Map::new();
-    match name {
+    let usual_protocol = if name == "anthropic" { MESSAGES } else { CHAT };
+    match if protocol == usual_protocol { name } else { "" } {
         "deepseek" => {
             let efforts = deepseek_reasoning_efforts();
             let defaults = json!({
@@ -476,7 +526,7 @@ fn provider_model_profile(name: &str, protocol: &str) -> (Value, Map<String, Val
             }
             // The last one that needs a budget.
             for m in ["claude-haiku-4-5", "claude-haiku-4-5-20251001"] {
-                meta.insert(m.into(), model(200_000, anthropic_reasoning_efforts()));
+                meta.insert(m.into(), model(200_000, thinking_budgets(64000)));
             }
             (model(200_000, claude_reasoning_efforts(&all)), meta)
         }
@@ -536,7 +586,7 @@ fn provider_model_profile(name: &str, protocol: &str) -> (Value, Map<String, Val
                 "max_output_tokens": 16384,
                 "supports_tool_use": true,
                 "supports_vision": true,
-                "reasoning_efforts": anthropic_reasoning_efforts()
+                "reasoning_efforts": thinking_budgets(16384)
             });
             (defaults, meta)
         }
@@ -562,21 +612,154 @@ fn provider_model_profile(name: &str, protocol: &str) -> (Value, Map<String, Val
     }
 }
 
-pub fn add_provider(name: &str, base_url: &str, protocol: &str, model: &str, needs_key: bool) -> Result<(), String> {
-    let name = name.trim();
-    let ok = !name.is_empty() && name.len() <= 40 && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) && name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
-    if !ok {
-        return Err("Use letters, numbers, dot, dash or underscore for the name".into());
+const MAX_PROVIDERS: usize = 32;
+const MAX_MODELS: usize = 256;
+const MAX_MODEL_ID: usize = 1024;
+const MAX_BASE_URL: usize = 2048;
+const MAX_SETTINGS: usize = 64 * 1024;
+const SPARE_SETTINGS: usize = 1024;
+const TOO_MANY_MODELS: &str = "That is too many models. Remove some and try again.";
+
+fn check_provider_name(name: &str) -> Result<(), String> {
+    let plain = name.chars().all(|c| c.is_ascii_alphanumeric() || "_-".contains(c));
+    if !plain || name.len() > 40 || !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return Err("Start the name with a letter. Use only A to Z, numbers, dashes and underscores.".into());
     }
-    if BUILTIN.iter().any(|b| b.0 == name) {
+    if BUILTIN.iter().map(|b| b.0).chain(["gateway", "google"]).any(|taken| taken.eq_ignore_ascii_case(name)) {
         return Err("That name is taken by a built-in provider".into());
     }
-    let base_url = base_url.trim();
+    Ok(())
+}
+
+fn check_room(s: &Value, name: &str) -> Result<(), String> {
+    let full = s["providers"].as_object().is_some_and(|list| list.len() >= MAX_PROVIDERS && !list.contains_key(name));
+    if full { Err(crate::tf!("You can have up to {n} providers. Remove one first.", n = MAX_PROVIDERS)) } else { Ok(()) }
+}
+
+fn settings_size(s: &Value) -> usize {
+    serde_json::to_string_pretty(s).map_or(0, |text| text.len())
+}
+
+fn check_size(s: &Value) -> Result<(), String> {
+    if settings_size(s) + SPARE_SETTINGS < MAX_SETTINGS { Ok(()) } else { Err(TOO_MANY_MODELS.into()) }
+}
+
+fn provider_key_env(name: &str) -> String {
+    format!("{}_API_KEY", name.to_uppercase().replace(|c: char| !c.is_ascii_alphanumeric(), "_"))
+}
+
+fn has_its_own_page(name: &str) -> bool {
+    use crate::cli_bridge::{AGY_PROVIDER, CLAUDE_PROVIDER, OPENCODE_PROVIDER};
+    crate::oauth::supports(name) || ["apple", CLAUDE_PROVIDER, AGY_PROVIDER, OPENCODE_PROVIDER].contains(&name)
+}
+
+pub fn check_custom_name(name: &str) -> Result<(), String> {
+    check_provider_name(name)?;
+    if has_its_own_page(&name.to_ascii_lowercase()) {
+        return Err("That name is taken by a built-in provider".into());
+    }
+    if settings()["providers"].get(name).is_some() {
+        return Err("A provider with that name already exists".into());
+    }
+    Ok(())
+}
+
+pub fn is_custom(p: &Provider) -> bool {
+    let preset = PRESETS.iter().find(|x| x.name == p.name);
+    let elsewhere = |x: &Preset| p.base_url.as_deref().is_some_and(|url| url != x.url);
+    !p.builtin && !has_its_own_page(&p.name) && (!p.models.is_empty() || preset.is_none_or(elsewhere))
+}
+
+pub fn declared_models(name: &str) -> Vec<String> {
+    settings()["providers"][name]["model_metadata"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default()
+}
+
+pub fn picked_models(provider: &Value) -> Option<Vec<String>> {
+    (provider["fetch_models"].as_bool() == Some(false)).then(|| provider["model_metadata"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default())
+}
+
+pub fn saved_key(name: &str) -> Option<String> {
+    let env = settings()["providers"][name]["auth"]["env"].as_str().map(str::to_string).unwrap_or_else(|| provider_key_env(name));
+    keys().get(name).and_then(Value::as_str).map(str::to_string).or_else(|| std::env::var(env).ok()).filter(|k| !k.trim().is_empty())
+}
+
+fn valid_base_url(url: &str) -> bool {
+    if url.len() > MAX_BASE_URL || !url.bytes().all(|b| b.is_ascii_graphic() && b != b'\\') {
+        return false;
+    }
+    let Some((_, rest)) = url.split_once("://") else { return false };
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let port = match authority.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((ip, port)) if ip.parse::<std::net::Ipv6Addr>().is_ok() => port,
+            _ => return false,
+        },
+        None => {
+            let (host, port) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
+            let label = |l: &str| (1..=63).contains(&l.len()) && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+            if host.len() > 253 || !host.split('.').all(label) {
+                return false;
+            }
+            port
+        }
+    };
+    let digits = port.strip_prefix(':').unwrap_or_default();
+    if !port.is_empty() && !(digits.bytes().all(|b| b.is_ascii_digit()) && digits.len() < 6 && digits.parse::<u16>().is_ok_and(|n| n > 0)) {
+        return false;
+    }
+    let mut left = path;
+    while let Some(c) = left.chars().next() {
+        if c == '%' {
+            let byte = left.get(1..3).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit())).and_then(|h| u8::from_str_radix(h, 16).ok());
+            if !byte.is_some_and(|b| b >= 0x20 && b != 0x7f) {
+                return false;
+            }
+            left = &left[3..];
+        } else if c.is_ascii_alphanumeric() || "/-._~!$&'()*+,;=:@".contains(c) {
+            left = &left[1..];
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn clean_base_url(url: &str, protocol: &str) -> Result<String, String> {
+    let url = url.trim().trim_end_matches('/');
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("The base URL must start with http:// or https://".into());
+    }
+    let url = ["/chat/completions", "/responses", "/messages"].iter().find_map(|end| url.strip_suffix(end)).unwrap_or(url).trim_end_matches('/');
+    let path = url.splitn(4, '/').nth(3).unwrap_or_default();
+    let versioned = path.rsplit('/').next().and_then(|last| last.strip_prefix('v')).is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()));
+    let url = if protocol == "anthropic-messages" && !versioned { format!("{url}/v1") } else { url.to_string() };
+    if valid_base_url(&url) { Ok(url) } else { Err("That base URL is not valid".into()) }
+}
+
+fn kept_or_clean_url(saved: &Value, url: &str, protocol: &str) -> Result<String, String> {
+    let url = url.trim();
+    let kept = saved["protocol"].as_str() == Some(protocol) && saved["base_url"].as_str() == Some(url);
+    if kept { Ok(url.to_string()) } else { clean_base_url(url, protocol) }
+}
+
+pub fn custom_base_url(saved_as: Option<&str>, url: &str, protocol: &str) -> Result<String, String> {
+    let saved = saved_as.map(|name| settings()["providers"][name].clone()).unwrap_or_default();
+    kept_or_clean_url(&saved, url, protocol)
+}
+
+pub fn valid_model_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_MODEL_ID && id.trim() == id && !id.chars().any(char::is_control)
+}
+
+pub fn add_provider(name: &str, base_url: &str, protocol: &str, model: &str, needs_key: bool) -> Result<(), String> {
+    let name = name.trim();
+    check_provider_name(name)?;
+    let base_url = base_url.trim().trim_end_matches('/');
     if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
         return Err("The base URL must start with http:// or https://".into());
     }
-    let mut s = settings();
-    let env = format!("{}_API_KEY", name.to_uppercase().replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
+    let mut s = settings_to_change()?;
+    check_room(&s, name)?;
     let (defaults, mut meta) = provider_model_profile(name, protocol);
     let model = model.trim();
     if !model.is_empty() && !meta.contains_key(model) {
@@ -585,12 +768,12 @@ pub fn add_provider(name: &str, base_url: &str, protocol: &str, model: &str, nee
     let mut entry = json!({
         "protocol": protocol,
         "base_url": base_url,
-        "auth": if needs_key { json!({"type": "bearer", "env": env}) } else { json!({"type": "none"}) },
+        "auth": if needs_key { json!({"type": "bearer", "env": provider_key_env(name)}) } else { json!({"type": "none"}) },
         "fetch_models": true,
         "model_defaults": defaults,
         "model_metadata": meta,
     });
-    if protocol == "openai-chat-completions" {
+    if protocol == CHAT {
         entry["tool_choice_mode"] = json!("send");
     }
     let saved = obj(&mut s, "providers");
@@ -602,7 +785,245 @@ pub fn add_provider(name: &str, base_url: &str, protocol: &str, model: &str, nee
     if !model.is_empty() {
         obj(&mut s, "models").insert(name.into(), json!(model));
     }
+    check_size(&s)?;
     save_settings(&s)
+}
+
+fn host_of(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.split(['/', ':']).next().unwrap_or_default().to_ascii_lowercase()
+}
+
+pub fn at_vendor(name: &str, vendor_host: &str) -> bool {
+    settings()["providers"][name]["base_url"].as_str().is_none_or(|url| host_of(url) == vendor_host)
+}
+
+fn is_openai_host(base_url: &str) -> bool {
+    host_of(base_url) == "api.openai.com"
+}
+
+fn is_openai_reasoner(id: &str) -> bool {
+    let id = crate::brand::last_part(id).to_ascii_lowercase();
+    let number = |rest: &str| rest.split(|c: char| !c.is_ascii_digit()).next().and_then(|n| n.parse::<u32>().ok());
+    let gpt = id.strip_prefix("gpt-").and_then(number).is_some_and(|n| (5..30).contains(&n));
+    gpt || id.strip_prefix('o').and_then(number).is_some_and(|n| (1..10).contains(&n))
+}
+
+fn openai_levels(protocol: &str) -> Value {
+    if protocol != RESPONSES {
+        return openai_reasoning_efforts(false);
+    }
+    ["low", "medium", "high"].iter().map(|l| (l.to_string(), json!({"reasoning": {"effort": l}}))).collect::<Map<_, _>>().into()
+}
+
+fn claude_version(id: &str) -> Option<(u32, u32)> {
+    let id = id.to_ascii_lowercase();
+    let (_, tail) = id.rsplit_once("claude-")?;
+    let mut numbers = tail.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse::<u32>().ok()).filter(|n| *n < 100);
+    Some((numbers.next()?, numbers.next().unwrap_or(0)))
+}
+
+fn claude_levels(id: &str) -> Option<Value> {
+    match claude_version(id)? {
+        v if v >= (4, 7) => Some(claude_reasoning_efforts(&["low", "medium", "high", "xhigh", "max"])),
+        v if v >= (4, 6) => Some(claude_reasoning_efforts(&["low", "medium", "high", "max"])),
+        v if v < (3, 7) => Some(json!({})),
+        _ => None,
+    }
+}
+
+struct CustomProfile {
+    openai: bool,
+    protocol: String,
+    defaults: Value,
+    known: Map<String, Value>,
+}
+
+impl CustomProfile {
+    fn new(name: &str, base_url: &str, protocol: &str) -> Self {
+        let openai = protocol != MESSAGES && (name == "openai" || is_openai_host(base_url));
+        let vendor = name != "anthropic" && PRESETS.iter().any(|x| x.name == name && host_of(x.url) == host_of(base_url));
+        let (mut defaults, mut known) = if openai { provider_model_profile("openai", CHAT) } else { provider_model_profile(if vendor { name } else { "" }, protocol) };
+        if openai && let Some(defaults) = defaults.as_object_mut() {
+            defaults.remove("reasoning_efforts");
+        }
+        if protocol == MESSAGES {
+            known.extend(provider_model_profile("anthropic", protocol).1);
+        }
+        Self { openai, protocol: protocol.into(), defaults, known }
+    }
+
+    fn model(&self, id: &str) -> Value {
+        if let Some(known) = self.known.get(id) {
+            return known.clone();
+        }
+        let levels = if self.protocol == MESSAGES {
+            claude_levels(id)
+        } else {
+            (self.openai && is_openai_reasoner(id) && !crate::brand::last_part(id).to_ascii_lowercase().contains("chat")).then(|| openai_levels(&self.protocol))
+        };
+        levels.map_or_else(|| json!({}), |levels| json!({"reasoning_efforts": levels}))
+    }
+}
+
+const LIMIT_FIELD: &str = "output_limit_field";
+pub const OLD_LIMIT: &str = "max_tokens";
+pub const NEW_LIMIT: &str = "max_completion_tokens";
+
+fn saved_limit(entry: &Value, model: &str) -> Option<&'static str> {
+    let saved = entry["model_metadata"][model][LIMIT_FIELD].as_str().or_else(|| entry["model_defaults"][LIMIT_FIELD].as_str())?;
+    [OLD_LIMIT, NEW_LIMIT].into_iter().find(|field| *field == saved)
+}
+
+pub fn limit_field(saved_as: Option<&str>, base_url: &str, protocol: &str, model: &str) -> &'static str {
+    let saved = saved_as.map(|name| settings()["providers"][name].clone()).unwrap_or_default();
+    let same_server = saved["protocol"].as_str() == Some(protocol) && saved["base_url"].as_str() == Some(base_url);
+    let usual = if is_openai_host(base_url) || is_openai_reasoner(model) { NEW_LIMIT } else { OLD_LIMIT };
+    saved_limit(&saved, model).filter(|_| same_server).unwrap_or(usual)
+}
+
+fn forget_limits(entry: &mut Value) {
+    if let Some(defaults) = entry.get_mut("model_defaults").and_then(Value::as_object_mut) {
+        defaults.remove(LIMIT_FIELD);
+    }
+    for model in entry.get_mut("model_metadata").and_then(Value::as_object_mut).into_iter().flat_map(|m| m.values_mut()).filter_map(Value::as_object_mut) {
+        model.remove(LIMIT_FIELD);
+    }
+}
+
+fn set_limits(entry: &mut Value) -> bool {
+    if entry["protocol"].as_str() != Some(CHAT) || entry["model_defaults"].get(LIMIT_FIELD).is_some() {
+        return false;
+    }
+    if entry["base_url"].as_str().is_some_and(is_openai_host) {
+        obj(entry, "model_defaults").insert(LIMIT_FIELD.into(), json!(NEW_LIMIT));
+        return true;
+    }
+    let mut changed = false;
+    for (id, model) in entry.get_mut("model_metadata").and_then(Value::as_object_mut).into_iter().flatten() {
+        if is_openai_reasoner(id) && let Some(model) = model.as_object_mut().filter(|m| !m.contains_key(LIMIT_FIELD)) {
+            model.insert(LIMIT_FIELD.into(), json!(NEW_LIMIT));
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn keep_tested_limit(entry: &mut Value, model: &str, limit: &str) {
+    let listed = entry["model_metadata"].get(model).is_some();
+    let full = entry["model_metadata"].as_object().is_some_and(|m| m.len() >= MAX_MODELS);
+    let usual = (!listed && !is_openai_reasoner(model)).then_some(OLD_LIMIT);
+    if entry["protocol"].as_str() != Some(CHAT) || (full && !listed) || saved_limit(entry, model).or(usual) == Some(limit) {
+        return;
+    }
+    let for_all = limit == NEW_LIMIT && !is_openai_reasoner(model);
+    if for_all {
+        obj(entry, "model_defaults").insert(LIMIT_FIELD.into(), json!(limit));
+    }
+    if !for_all || entry["model_metadata"][model].get(LIMIT_FIELD).is_some() {
+        entry["model_metadata"][model][LIMIT_FIELD] = json!(limit);
+    }
+}
+
+pub struct CustomProvider<'a> {
+    pub name: &'a str,
+    pub base_url: &'a str,
+    pub protocol: &'a str,
+    pub models: Option<&'a [String]>,
+    pub needs_key: bool,
+    pub limits: &'a [(&'a str, &'a str)],
+}
+
+pub fn add_custom_provider(p: &CustomProvider) -> Result<(), String> {
+    check_custom_name(p.name)?;
+    let mut s = settings_to_change()?;
+    check_room(&s, p.name)?;
+    write_custom_provider(&mut s, p)?;
+    save_settings(&s)
+}
+
+pub fn edit_custom_provider(p: &CustomProvider) -> Result<(), String> {
+    let mut s = settings_to_change()?;
+    check_room(&s, p.name)?;
+    write_custom_provider(&mut s, p)?;
+    save_settings(&s)?;
+    if p.needs_key && keys().contains_key(p.name) {
+        share_key_with_cli(p.name);
+    }
+    Ok(())
+}
+
+fn write_custom_provider(s: &mut Value, p: &CustomProvider) -> Result<(), String> {
+    let picked: Option<Vec<String>> = p.models.map(|ids| ids.iter().filter(|id| valid_model_id(id)).cloned().collect());
+    if picked.as_ref().is_some_and(Vec::is_empty) {
+        return Err("Add at least one model".into());
+    }
+    if picked.as_ref().is_some_and(|ids| ids.len() > MAX_MODELS) {
+        return Err(TOO_MANY_MODELS.into());
+    }
+    let mut entry = s["providers"].get(p.name).cloned().unwrap_or_else(|| json!({}));
+    let same_protocol = entry["protocol"].as_str() == Some(p.protocol);
+    let base_url = kept_or_clean_url(&entry, p.base_url, p.protocol)?;
+    let same_address = entry["base_url"].as_str() == Some(base_url.as_str());
+    let profile = CustomProfile::new(p.name, &base_url, p.protocol);
+    if !same_protocol {
+        entry["model_defaults"] = profile.defaults.clone();
+        if p.protocol == CHAT {
+            entry["tool_choice_mode"] = json!("send");
+        } else if let Some(entry) = entry.as_object_mut() {
+            entry.remove("tool_choice_mode");
+        }
+    }
+    let has_defaults = entry["model_defaults"].as_object().is_some_and(|defaults| defaults.keys().any(|field| field != LIMIT_FIELD));
+    let fresh = |id: &str| {
+        let own = profile.model(id);
+        if has_defaults {
+            return own;
+        }
+        let mut all = profile.defaults.clone();
+        for (field, value) in own.as_object().into_iter().flatten() {
+            all[field.as_str()] = value.clone();
+        }
+        all
+    };
+    let saved = entry["model_metadata"].as_object().cloned().unwrap_or_default();
+    let ids = picked.clone().unwrap_or_else(|| saved.keys().cloned().collect());
+    let meta: Map<String, Value> = ids.into_iter().map(|id| (id.clone(), saved.get(&id).filter(|_| same_protocol).cloned().unwrap_or_else(|| fresh(&id)))).collect();
+    if picked.is_some() {
+        entry["fetch_models"] = json!(false);
+    }
+    if picked.is_some() || !same_protocol {
+        entry["model_metadata"] = Value::Object(meta);
+    }
+    entry["protocol"] = json!(p.protocol);
+    entry["base_url"] = json!(base_url);
+    if !same_address {
+        forget_limits(&mut entry);
+    }
+    set_limits(&mut entry);
+    repair_thinking(&mut entry);
+    for found in [NEW_LIMIT, OLD_LIMIT] {
+        for (model, _) in p.limits.iter().filter(|(_, limit)| *limit == found) {
+            keep_tested_limit(&mut entry, model, found);
+        }
+    }
+    let has_auth = matches!(entry["auth"]["type"].as_str(), Some("bearer" | "command"));
+    if !p.needs_key {
+        entry["auth"] = json!({"type": "none"});
+    } else if !has_auth {
+        entry["auth"] = json!({"type": "bearer", "env": provider_key_env(p.name)});
+    }
+    obj(s, "providers").insert(p.name.into(), entry);
+    if let Some(ids) = picked {
+        let listed = |id: &Value| id.as_str().is_some_and(|id| ids.iter().any(|m| m == id));
+        if !listed(&s["models"][p.name]) {
+            obj(s, "models").insert(p.name.into(), json!(ids[0]));
+        }
+        if s["provider"].as_str() == Some(p.name) && !listed(&s["model"]) {
+            s["model"] = json!(ids[0]);
+        }
+    }
+    check_size(s)
 }
 
 /// Points the CLI bridge's providers at the address it has in this run. One that
@@ -631,6 +1052,31 @@ pub fn leave_apple_default() {
     if let Some(last) = crate::db::pref("last_model").and_then(|v| v.as_str().map(str::to_string)).filter(|m| !m.starts_with("apple/")) {
         set_default_model(&last);
     }
+}
+
+fn repair_thinking(cfg: &mut Value) -> bool {
+    if cfg["protocol"].as_str() != Some(MESSAGES) {
+        return false;
+    }
+    let usual = cfg["model_defaults"]["max_output_tokens"].as_u64().unwrap_or(16384);
+    let mut repaired = false;
+    let mut repair = |model: &mut Value| {
+        let limit = model["max_output_tokens"].as_u64().unwrap_or(usual);
+        let levels = &model["reasoning_efforts"];
+        let fits = levels.as_object().is_some_and(|levels| levels.values().all(|l| l["thinking"]["budget_tokens"].as_u64().is_none_or(|tokens| tokens < limit)));
+        if !budgets_we_wrote(levels) || (fits && levels.get("none").is_some()) {
+            return;
+        }
+        model["reasoning_efforts"] = thinking_budgets(limit);
+        repaired = true;
+    };
+    if let Some(defaults) = cfg.get_mut("model_defaults") {
+        repair(defaults);
+    }
+    for model in cfg.get_mut("model_metadata").and_then(Value::as_object_mut).into_iter().flat_map(|m| m.values_mut()) {
+        repair(model);
+    }
+    repaired
 }
 
 pub fn migrate_legacy_model() {
@@ -671,8 +1117,9 @@ pub fn migrate_legacy_model() {
             }
             let protocol = cfg["protocol"].as_str().unwrap_or("openai-chat-completions").to_string();
             let (defaults, preset_meta) = provider_model_profile(name, &protocol);
+            let picked = picked_models(cfg).is_some();
             // Saved before Claude refused a thinking budget. Every turn would fail.
-            if name == "anthropic" {
+            if name == "anthropic" && !picked {
                 if has_thinking_budget(&cfg["model_defaults"]) {
                     cfg["model_defaults"] = defaults.clone();
                     repaired = true;
@@ -684,7 +1131,10 @@ pub fn migrate_legacy_model() {
                     }
                 }
             }
-            if defaults.get("reasoning_efforts").is_some() {
+            if (picked || cfg["base_url"].as_str().is_some_and(is_openai_host)) && set_limits(cfg) {
+                repaired = true;
+            }
+            if !picked && defaults.get("reasoning_efforts").is_some() {
                 if !cfg["model_defaults"].is_object() {
                     cfg["model_defaults"] = defaults.clone();
                     repaired = true;
@@ -693,7 +1143,7 @@ pub fn migrate_legacy_model() {
                     repaired = true;
                 }
             }
-            if !preset_meta.is_empty() {
+            if !preset_meta.is_empty() && !picked {
                 if !cfg["model_metadata"].is_object() {
                     cfg["model_metadata"] = json!({});
                 }
@@ -715,6 +1165,9 @@ pub fn migrate_legacy_model() {
                     }
                 }
             }
+            if repair_thinking(cfg) {
+                repaired = true;
+            }
         }
     }
     if let Some(provider) = s["provider"].as_str().map(str::to_string)
@@ -728,21 +1181,64 @@ pub fn migrate_legacy_model() {
         repaired = true;
     }
     repaired |= crate::copilot::heal(&mut s, None);
-    if repaired {
+    if repaired && settings_size(&s) < MAX_SETTINGS {
         let _ = save_settings(&s);
     }
 }
 
 pub fn set_default_model(value: &str) {
     let Some((provider, model)) = value.split_once('/') else { return };
-    let mut s = settings();
-    if !s["providers"].get(provider).is_some() && !PRESETS.iter().any(|p| p.name == provider) && !BUILTIN.iter().any(|b| b.0 == provider) {
+    let Ok(mut s) = settings_to_change() else { return };
+    if !s["providers"].get(provider).is_some() && !BUILTIN.iter().any(|b| b.0 == provider) {
         return;
     }
     s["provider"] = json!(provider);
     s["model"] = json!(model);
     obj(&mut s, "models").insert(provider.to_string(), json!(model));
     let _ = save_settings(&s);
+}
+
+/// The first connected provider with a model, when no default was ever chosen.
+fn unchosen_default(s: &Value, list: &[Provider]) -> Option<String> {
+    if s["provider"].as_str().is_some_and(|p| !p.is_empty()) {
+        return None;
+    }
+    list.iter().filter(|p| p.connected && p.name != "apple").find_map(|p| {
+        let model = p.model.as_deref().map(str::trim).filter(|m| !m.is_empty())?;
+        Some(format!("{}/{model}", p.name))
+    })
+}
+
+/// Without a default the engine asks for its own gateway, even with a provider connected.
+/// True only when a default was saved, so a caller that retries cannot loop.
+pub fn use_connected_default() -> bool {
+    let Some(value) = unchosen_default(&settings(), &providers().1) else { return false };
+    set_default_model(&value);
+    settings()["provider"].as_str().is_some_and(|p| !p.is_empty())
+}
+
+fn needs_a_saved_key(auth: &Value) -> bool {
+    let helper = auth["command"].get(1).and_then(Value::as_str);
+    let from_env = auth["env"].as_str().is_some_and(|name| std::env::var(name).is_ok());
+    (auth["type"].as_str() == Some("bearer") && !from_env) || matches!(helper, Some("provider-key" | "copilot-token" | "kimi-token"))
+}
+
+fn default_instead(s: &Value, gateway_refused: bool, list: &[Provider], name: &str) -> Option<String> {
+    let chosen = s["provider"].as_str().unwrap_or_default();
+    let works = match (list.iter().find(|p| p.name == chosen), chosen) {
+        (Some(p), _) => p.connected || !(p.builtin || needs_a_saved_key(&s["providers"][chosen]["auth"])),
+        (None, "" | "gateway") => !gateway_refused,
+        (None, other) => other == "google" || s["experimental"]["mods"] == json!(true),
+    };
+    let model = list.iter().find(|p| p.name == name && p.connected)?.model.as_deref().map(str::trim).filter(|m| !m.is_empty())?;
+    (!works).then(|| format!("{name}/{model}"))
+}
+
+pub fn use_if_default_cannot_start(name: &str, gateway_refused: bool) {
+    if let Some(value) = default_instead(&settings(), gateway_refused, &providers().1, name) {
+        set_default_model(&value);
+        let _ = crate::db::set_pref("last_model", json!(value));
+    }
 }
 
 pub fn set_model_meta(provider: &str, model: &str, context_window: u64, max_output: u64) -> Result<(), String> {
@@ -762,21 +1258,20 @@ pub fn set_model_meta(provider: &str, model: &str, context_window: u64, max_outp
 }
 
 pub fn remove_provider(name: &str) -> Result<(), String> {
-    let mut s = settings();
+    let mut s = settings_to_change()?;
     obj(&mut s, "providers").remove(name);
     obj(&mut s, "models").remove(name);
-    if s["provider"].as_str() == Some(name) {
-        let next = s["providers"]
-            .as_object()
-            .and_then(|m| m.keys().next().cloned());
-        if let Some(alt) = next {
-            s["provider"] = json!(alt);
-        } else if let Some(root) = s.as_object_mut() {
-            root.remove("provider");
-        }
+    let was_default = s["provider"].as_str() == Some(name);
+    if was_default && let Some(root) = s.as_object_mut() {
+        root.remove("provider");
+        root.remove("model");
     }
     save_settings(&s)?;
-    remove_key(name)
+    remove_key(name)?;
+    if was_default {
+        use_connected_default();
+    }
+    Ok(())
 }
 
 pub fn has_connected_provider() -> bool {
@@ -794,7 +1289,7 @@ pub fn login(login: &str) -> std::io::Result<std::process::Child> {
 
 pub fn oauth_placeholder(i: usize) -> Provider {
     let p = &PRESETS[i];
-    Provider { name: p.name.into(), label: p.label.into(), builtin: false, kind: Kind::Account, connected: false, key_hint: None, base_url: Some(p.url.into()), protocol: None, model: None, login: None, oauth: true }
+    Provider { name: p.name.into(), label: p.label.into(), builtin: false, kind: Kind::Account, connected: false, key_hint: None, base_url: Some(p.url.into()), protocol: None, model: None, models: vec![], login: None, oauth: true }
 }
 
 pub fn oauth_sign_in(name: &str) -> Result<(), String> {
@@ -1498,6 +1993,451 @@ mod tests {
             assert!(local || p.url.starts_with("https://"), "{}", p.name);
             assert!(!local || !p.key, "{}", p.name);
             assert!(!p.url.ends_with('/') && !p.url.contains(['{', '<']), "{}", p.name);
+        }
+    }
+
+    #[test]
+    fn a_connected_provider_becomes_the_default_only_when_none_was_chosen() {
+        let provider = |name: &str, connected: bool, model: Option<&str>| Provider {
+            name: name.into(),
+            label: name.into(),
+            builtin: false,
+            kind: Kind::Key,
+            connected,
+            key_hint: None,
+            base_url: None,
+            protocol: None,
+            model: model.map(str::to_string),
+            models: vec![],
+            login: None,
+            oauth: false,
+        };
+        let list = [provider("no-key", false, Some("a")), provider("no-model", true, None), provider("blank", true, Some(" ")), provider("mine", true, Some("org/model"))];
+        assert_eq!(unchosen_default(&json!({}), &list).as_deref(), Some("mine/org/model"));
+        assert_eq!(unchosen_default(&json!({"provider": "other"}), &list), None);
+        assert_eq!(unchosen_default(&json!({}), &list[..3]), None);
+    }
+
+    #[test]
+    fn a_provider_name_is_one_the_engine_takes() {
+        for good in ["my-provider", "a", "Acme_2"] {
+            assert!(check_provider_name(good).is_ok(), "{good}");
+        }
+        for bad in ["", "2fast", "-a", "a.b", "a b", "caf\u{e9}", "gateway", "Google", "CODEX", &"a".repeat(41)] {
+            assert!(check_provider_name(bad).is_err(), "{bad}");
+        }
+        assert!(has_its_own_page("openrouter") && has_its_own_page("apple") && !has_its_own_page("my-provider"));
+    }
+
+    #[test]
+    fn a_base_url_is_cleaned_and_checked() {
+        let chat = "openai-chat-completions";
+        let good = [
+            (" https://api.example.com/v1/ ", chat, "https://api.example.com/v1"),
+            ("https://api.example.com/v1/chat/completions", chat, "https://api.example.com/v1"),
+            ("https://api.example.com/v1/responses/", "openai-responses", "https://api.example.com/v1"),
+            ("https://api.anthropic.com", "anthropic-messages", "https://api.anthropic.com/v1"),
+            ("https://api.anthropic.com/v1/messages", "anthropic-messages", "https://api.anthropic.com/v1"),
+            ("https://proxy.example.com/anthropic/v2beta", "anthropic-messages", "https://proxy.example.com/anthropic/v2beta"),
+            ("http://localhost:11434", chat, "http://localhost:11434"),
+            ("http://[::1]:8080/v1", chat, "http://[::1]:8080/v1"),
+        ];
+        for (typed, protocol, url) in good {
+            assert_eq!(clean_base_url(typed, protocol).as_deref(), Ok(url));
+        }
+        for bad in ["", "api.example.com", "ftp://a.b", "https://", "https://a b", "https://user@host", "https://a.b/?q=1", "https://a.b/#x", "https://-a.b", "https://a..b", "https://a.b:0", "https://a.b:99999", "https://a.b:", "https://a.b/%zz", "https://a.b/%0a", "https://[nope]"] {
+            assert!(clean_base_url(bad, chat).is_err(), "{bad}");
+        }
+        let saved = json!({"protocol": "anthropic-messages", "base_url": "https://odd.example.com"});
+        assert_eq!(kept_or_clean_url(&saved, "https://odd.example.com ", "anthropic-messages").as_deref(), Ok("https://odd.example.com"));
+        assert_eq!(kept_or_clean_url(&saved, "https://new.example.com", "anthropic-messages").as_deref(), Ok("https://new.example.com/v1"));
+    }
+
+    fn custom<'a>(models: &'a [String], protocol: &'a str, needs_key: bool) -> CustomProvider<'a> {
+        CustomProvider { name: "acme", base_url: "https://api.acme.test/v1", protocol, models: Some(models), needs_key, limits: &[] }
+    }
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|id| id.to_string()).collect()
+    }
+
+    #[test]
+    fn a_custom_provider_keeps_every_chosen_model() {
+        let mut s = json!({"provider": "other", "model": "o1", "theme": "dark"});
+        write_custom_provider(&mut s, &custom(&ids(&["b", "org/a", "c"]), "openai-chat-completions", true)).unwrap();
+        let p = &s["providers"]["acme"];
+        assert_eq!(picked_models(p), Some(ids(&["b", "org/a", "c"])));
+        assert_eq!((&p["fetch_models"], &p["tool_choice_mode"]), (&json!(false), &json!("send")));
+        assert_eq!(p["auth"], json!({"type": "bearer", "env": "ACME_API_KEY"}));
+        assert!(p["model_defaults"].is_object());
+        assert_eq!(p["model_metadata"]["org/a"], json!({}));
+        assert_eq!(s["models"]["acme"], "b");
+        assert_eq!((&s["provider"], &s["model"], &s["theme"]), (&json!("other"), &json!("o1"), &json!("dark")));
+    }
+
+    #[test]
+    fn editing_changes_only_what_was_edited() {
+        let mut s = json!({
+            "provider": "acme", "model": "old",
+            "models": {"acme": "old"},
+            "providers": {"acme": {
+                "protocol": "openai-chat-completions", "base_url": "https://api.acme.test/v1",
+                "auth": {"type": "command", "command": ["vouy", "provider-key", "acme"]},
+                "headers": {"X-Team": "a"}, "fetch_models": false,
+                "model_defaults": {"context_window": 1000},
+                "model_metadata": {"old": {}, "kept": {"context_window": 5}}
+            }}
+        });
+        let chat = "openai-chat-completions";
+        write_custom_provider(&mut s, &custom(&ids(&["new", "kept"]), chat, true)).unwrap();
+        let p = s["providers"]["acme"].clone();
+        assert_eq!(p["model_metadata"], json!({"new": {}, "kept": {"context_window": 5}}));
+        assert_eq!((&p["headers"], &p["auth"]["type"], &p["model_defaults"]), (&json!({"X-Team": "a"}), &json!("command"), &json!({"context_window": 1000})));
+        assert_eq!((&s["models"]["acme"], &s["model"]), (&json!("new"), &json!("new")));
+
+        write_custom_provider(&mut s, &custom(&ids(&["kept", "new"]), chat, false)).unwrap();
+        assert_eq!(s["providers"]["acme"]["auth"], json!({"type": "none"}));
+        assert_eq!(s["model"], "new");
+
+        write_custom_provider(&mut s, &custom(&ids(&["kept"]), "anthropic-messages", true)).unwrap();
+        let p = &s["providers"]["acme"];
+        assert_eq!((&p["protocol"], &p["headers"], &p["auth"]["type"]), (&json!("anthropic-messages"), &json!({"X-Team": "a"}), &json!("bearer")));
+        assert!(p.get("tool_choice_mode").is_none());
+        assert_eq!(p["model_metadata"], json!({"kept": {}}));
+    }
+
+    #[test]
+    fn a_provider_that_lists_its_own_models_does_so_until_they_are_picked() {
+        let old = json!({"providers": {"acme": {"protocol": "openai-responses", "base_url": "https://api.acme.test/v1", "auth": {"type": "none"}, "fetch_models": true, "model_metadata": {"a": {"context_window": 9}}}}});
+        let mut s = old.clone();
+        s["models"] = json!({"acme": "from-the-server"});
+        write_custom_provider(&mut s, &CustomProvider { models: None, ..custom(&[], "openai-responses", false) }).unwrap();
+        assert_eq!(s["providers"], old["providers"]);
+        assert_eq!(s["models"]["acme"], "from-the-server");
+        assert_eq!(picked_models(&s["providers"]["acme"]), None);
+        write_custom_provider(&mut s, &custom(&ids(&["a", "b"]), "openai-responses", false)).unwrap();
+        assert_eq!(picked_models(&s["providers"]["acme"]), Some(ids(&["a", "b"])));
+        assert_eq!(s["providers"]["acme"]["model_metadata"]["a"], json!({"context_window": 9}));
+        assert!(s["providers"]["acme"]["model_metadata"]["b"]["context_window"].is_number());
+    }
+
+    #[test]
+    fn a_picked_list_that_was_not_changed_keeps_the_default_model() {
+        let mut s = json!({
+            "models": {"acme": "b"},
+            "providers": {"acme": {"protocol": CHAT, "base_url": "https://api.acme.test/v1", "auth": {"type": "none"}, "fetch_models": false, "model_defaults": {}, "model_metadata": {"a": {}, "b": {}}}}
+        });
+        let kept = s["providers"]["acme"].clone();
+        write_custom_provider(&mut s, &CustomProvider { models: None, ..custom(&[], CHAT, false) }).unwrap();
+        assert_eq!((&s["providers"]["acme"], &s["models"]["acme"]), (&kept, &json!("b")));
+
+        write_custom_provider(&mut s, &CustomProvider { models: None, ..custom(&[], MESSAGES, false) }).unwrap();
+        assert_eq!(picked_models(&s["providers"]["acme"]), Some(ids(&["a", "b"])));
+        assert_eq!(s["models"]["acme"], "b");
+    }
+
+    fn written(name: &str, base_url: &str, protocol: &str, models: &[&str], limits: &[(&str, &str)]) -> Value {
+        let mut s = json!({});
+        let models = ids(models);
+        write_custom_provider(&mut s, &CustomProvider { name, base_url, protocol, models: Some(&models), needs_key: true, limits }).unwrap();
+        s["providers"][name].clone()
+    }
+
+    #[test]
+    fn openai_models_get_the_reply_limit_and_levels_they_accept() {
+        let p = written("mine", "https://api.openai.com/v1", CHAT, &["gpt-5.4", "gpt-4o", "gpt-5-chat-latest"], &[]);
+        assert_eq!(p["model_defaults"][LIMIT_FIELD], NEW_LIMIT);
+        assert!(p["model_defaults"].get("reasoning_efforts").is_none());
+        assert_eq!(p["model_metadata"]["gpt-5.4"]["reasoning_efforts"]["low"], json!({"reasoning_effort": "low"}));
+        assert_eq!((&p["model_metadata"]["gpt-4o"], &p["model_metadata"]["gpt-5-chat-latest"]), (&json!({}), &json!({})));
+
+        let p = written("openai", "https://api.openai.com/v1", RESPONSES, &["o4-mini", "gpt-4.1"], &[]);
+        assert_eq!(p["model_metadata"]["o4-mini"]["reasoning_efforts"]["high"], json!({"reasoning": {"effort": "high"}}));
+        assert_eq!(p["model_metadata"]["gpt-4.1"], json!({}));
+        assert_eq!(p["model_defaults"]["supports_vision"], true);
+        assert!(!p.to_string().contains(LIMIT_FIELD));
+
+        let p = written("gate", "https://gate.example.com/v1", CHAT, &["openai/gpt-5-mini", "llama3"], &[]);
+        assert_eq!(p["model_metadata"], json!({"openai/gpt-5-mini": {LIMIT_FIELD: NEW_LIMIT}, "llama3": {}}));
+        assert!(p["model_defaults"].get(LIMIT_FIELD).is_none());
+    }
+
+    #[test]
+    fn openai_reasoners_are_told_apart_by_name() {
+        for id in ["gpt-5", "gpt-5.4-mini", "openai/gpt-6", "o1", "o3-mini", "azure/O4-mini"] {
+            assert!(is_openai_reasoner(id), "{id}");
+        }
+        for id in ["gpt-4o", "gpt-4.1", "gpt-3.5-turbo", "gpt-35-turbo", "gpt-oss:20b", "olmo-2", "o1000", "openai/", "qwen3", ""] {
+            assert!(!is_openai_reasoner(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn what_the_test_found_about_the_reply_limit_is_kept() {
+        let url = "https://gate.example.com/v1";
+        let p = written("gate", url, CHAT, &["smart", "fast"], &[("smart", NEW_LIMIT)]);
+        assert_eq!((saved_limit(&p, "smart"), saved_limit(&p, "fast")), (Some(NEW_LIMIT), Some(NEW_LIMIT)));
+        let p = written("gate", url, CHAT, &["gpt-5", "gpt-6"], &[("gpt-5", OLD_LIMIT)]);
+        assert_eq!((saved_limit(&p, "gpt-5"), saved_limit(&p, "gpt-6")), (Some(OLD_LIMIT), Some(NEW_LIMIT)));
+        let p = written("gate", url, CHAT, &["fast", "other"], &[("fast", OLD_LIMIT)]);
+        assert_eq!((saved_limit(&p, "fast"), saved_limit(&p, "other")), (Some(OLD_LIMIT), None));
+
+        let mut s = json!({"providers": {"acme": written("acme", "https://api.openai.com/v1", CHAT, &["a", "gpt-5"], &[])}});
+        write_custom_provider(&mut s, &CustomProvider { models: None, ..custom(&[], CHAT, true) }).unwrap();
+        let p = &s["providers"]["acme"];
+        assert_eq!((saved_limit(p, "a"), saved_limit(p, "gpt-5")), (None, Some(NEW_LIMIT)));
+        write_custom_provider(&mut s, &CustomProvider { models: None, ..custom(&[], MESSAGES, true) }).unwrap();
+        assert!(!s.to_string().contains(LIMIT_FIELD));
+    }
+
+    fn tested_unlisted(defaults: Value, model: &str, limit: &str) -> Value {
+        let address = custom(&[], CHAT, true).base_url;
+        let mut s = json!({"providers": {"acme": {"protocol": CHAT, "base_url": address, "fetch_models": true, "model_defaults": defaults, "model_metadata": {"a": {}}}}});
+        write_custom_provider(&mut s, &CustomProvider { models: None, limits: &[(model, limit)], ..custom(&[], CHAT, true) }).unwrap();
+        s["providers"]["acme"].clone()
+    }
+
+    #[test]
+    fn a_reply_limit_found_with_an_unlisted_model_is_kept() {
+        let plain = json!({"max_output_tokens": 4096});
+        let new_for_all = json!({"max_output_tokens": 4096, LIMIT_FIELD: NEW_LIMIT});
+        for (defaults, model, limit, all, own) in [
+            (&plain, "smart", NEW_LIMIT, Some(NEW_LIMIT), None),
+            (&plain, "smart", OLD_LIMIT, None, None),
+            (&plain, "gpt-5", OLD_LIMIT, None, Some(OLD_LIMIT)),
+            (&plain, "openai/gpt-5-mini", NEW_LIMIT, None, Some(NEW_LIMIT)),
+            (&new_for_all, "mistral-large", OLD_LIMIT, Some(NEW_LIMIT), Some(OLD_LIMIT)),
+        ] {
+            let p = tested_unlisted(defaults.clone(), model, limit);
+            assert_eq!(saved_limit(&p, "a"), all, "{model}");
+            assert_eq!(p["model_metadata"][model][LIMIT_FIELD].as_str(), own, "{model}");
+            assert_eq!(p["model_metadata"].as_object().unwrap().contains_key(model), own.is_some(), "{model}");
+        }
+    }
+
+    #[test]
+    fn every_model_tested_before_saving_keeps_its_result() {
+        let url = "https://gate.example.com/v1";
+        for (first, second) in [
+            (("mistral-large", OLD_LIMIT), ("smart", NEW_LIMIT)),
+            (("my-deploy", NEW_LIMIT), ("gpt-5-mini", NEW_LIMIT)),
+            (("gpt-5", OLD_LIMIT), ("llama", OLD_LIMIT)),
+        ] {
+            let p = written("gate", url, CHAT, &[first.0, second.0], &[first, second]);
+            assert_eq!((saved_limit(&p, first.0), saved_limit(&p, second.0)), (Some(first.1), Some(second.1)), "{first:?} {second:?}");
+        }
+        for protocol in [MESSAGES, RESPONSES] {
+            let p = written("gate", url, protocol, &["a", "gpt-5"], &[("a", OLD_LIMIT), ("gpt-5", NEW_LIMIT)]);
+            assert!(!p.to_string().contains(LIMIT_FIELD), "{protocol}");
+        }
+    }
+
+    #[test]
+    fn a_later_test_leaves_an_earlier_tested_model_alone() {
+        let models = ids(&["mistral-large", "smart"]);
+        let mut s = json!({});
+        for limit in [("mistral-large", OLD_LIMIT), ("smart", NEW_LIMIT)] {
+            write_custom_provider(&mut s, &CustomProvider { limits: &[limit], ..custom(&models, CHAT, true) }).unwrap();
+        }
+        let p = &s["providers"]["acme"];
+        assert_eq!((saved_limit(p, "mistral-large"), saved_limit(p, "smart")), (Some(OLD_LIMIT), Some(NEW_LIMIT)));
+    }
+
+    #[test]
+    fn a_tested_model_never_fills_the_list_past_its_end() {
+        let full: Map<String, Value> = (0..MAX_MODELS).map(|n| (format!("m{n}"), json!({}))).collect();
+        let mut entry = json!({"protocol": CHAT, "model_defaults": {}, "model_metadata": full});
+        keep_tested_limit(&mut entry, "gpt-5", NEW_LIMIT);
+        assert_eq!(entry["model_metadata"].as_object().unwrap().len(), MAX_MODELS);
+        keep_tested_limit(&mut entry, "m0", NEW_LIMIT);
+        assert_eq!(saved_limit(&entry, "m1"), Some(NEW_LIMIT));
+    }
+
+    #[test]
+    fn claude_models_think_the_way_their_version_does() {
+        let versions = [
+            ("claude-opus-4-7", (4, 7)),
+            ("anthropic/claude-opus-4.6", (4, 6)),
+            ("claude-sonnet-4-20250514", (4, 0)),
+            ("us.anthropic.claude-haiku-4-5-20251001-v1:0", (4, 5)),
+            ("claude-3-5-sonnet-latest", (3, 5)),
+            ("claude-sonnet-5", (5, 0)),
+        ];
+        for (id, version) in versions {
+            assert_eq!(claude_version(id), Some(version), "{id}");
+        }
+        assert_eq!((claude_version("glm-5"), claude_version("claude-instant")), (None, None));
+
+        let p = written("proxy", "https://proxy.example.com", MESSAGES, &["claude-opus-5-9", "anthropic/claude-sonnet-4-6", "claude-sonnet-4-5", "claude-3-haiku-20240307", "glm-5"], &[]);
+        let models = &p["model_metadata"];
+        assert_eq!(models["claude-opus-5-9"]["reasoning_efforts"]["xhigh"]["thinking"]["type"], "adaptive");
+        assert!(models["anthropic/claude-sonnet-4-6"]["reasoning_efforts"].get("xhigh").is_none() && !has_thinking_budget(&models["anthropic/claude-sonnet-4-6"]));
+        assert_eq!((&models["claude-sonnet-4-5"], &models["claude-3-haiku-20240307"], &models["glm-5"]), (&json!({}), &json!({"reasoning_efforts": {}}), &json!({})));
+        assert!(has_thinking_budget(&p["model_defaults"]));
+    }
+
+    #[test]
+    fn a_thinking_budget_leaves_room_for_the_answer() {
+        for (limit, names) in [(64000, 5), (16384, 4), (8192, 3), (4096, 2), (2048, 0)] {
+            let levels = thinking_budgets(limit);
+            let levels = levels.as_object().unwrap();
+            assert_eq!((levels.len(), levels.keys().next().is_some_and(|first| first == "none")), (names, names > 0), "{limit}");
+            assert!(levels.values().filter_map(|l| l["thinking"]["budget_tokens"].as_u64()).all(|tokens| (1024..limit).contains(&tokens)));
+        }
+    }
+
+    #[test]
+    fn only_thinking_budgets_the_app_wrote_are_repaired() {
+        let level = |tokens: u64| json!({"thinking": {"type": "enabled", "budget_tokens": tokens}});
+        let old = json!({"low": level(2048), "medium": level(8192), "high": level(16384), "max": level(32768)});
+        let own = json!({"low": level(3000), "huge": level(50000)});
+        let entry = json!({"protocol": MESSAGES,
+            "model_defaults": {"max_output_tokens": 16384, "reasoning_efforts": old},
+            "model_metadata": {"big": {"max_output_tokens": 64000, "reasoning_efforts": old}, "small": {"max_output_tokens": 4096, "reasoning_efforts": old}, "own": {"reasoning_efforts": own}, "plain": {}}});
+        let mut cfg = entry.clone();
+        assert!(repair_thinking(&mut cfg));
+        assert_eq!(cfg["model_defaults"]["reasoning_efforts"], thinking_budgets(16384));
+        assert_eq!(cfg["model_metadata"]["big"]["reasoning_efforts"], thinking_budgets(64000));
+        assert_eq!(cfg["model_metadata"]["small"]["reasoning_efforts"], thinking_budgets(4096));
+        assert_eq!((&cfg["model_metadata"]["own"], &cfg["model_metadata"]["plain"]), (&entry["model_metadata"]["own"], &json!({})));
+        assert!(!repair_thinking(&mut cfg));
+        let mut chat = entry;
+        chat["protocol"] = json!(CHAT);
+        assert!(!repair_thinking(&mut chat));
+    }
+
+    #[test]
+    fn a_vendor_name_means_the_vendor_only_at_its_own_address() {
+        let there = written("deepseek", "https://api.deepseek.com/v1", CHAT, &["x"], &[]);
+        assert!(there["model_defaults"].get("reasoning_efforts").is_some());
+        for (url, protocol) in [("https://proxy.example.com/v1", CHAT), ("https://api.deepseek.com/anthropic/v1", MESSAGES)] {
+            let p = written("deepseek", url, protocol, &["x"], &[]);
+            assert_eq!(p["model_defaults"], provider_model_profile("", protocol).0);
+        }
+    }
+
+    #[test]
+    fn a_vendor_profile_goes_with_the_format_the_vendor_uses() {
+        for (name, protocol) in [("openai", RESPONSES), ("openai", MESSAGES), ("deepseek", MESSAGES), ("anthropic", CHAT)] {
+            assert_eq!(provider_model_profile(name, protocol), provider_model_profile("", protocol), "{name} {protocol}");
+        }
+        let claude = written("anthropic", "https://api.anthropic.com/v1", MESSAGES, &["claude-sonnet-4-5", "claude-opus-5-9"], &[]);
+        assert_eq!(claude["model_defaults"]["reasoning_efforts"], thinking_budgets(16384));
+        assert!(claude["model_metadata"]["claude-sonnet-4-5"].get("reasoning_efforts").is_none());
+        assert_eq!(claude["model_metadata"]["claude-opus-5-9"]["reasoning_efforts"]["high"]["thinking"]["type"], "adaptive");
+    }
+
+    #[test]
+    fn a_model_added_to_an_entry_without_defaults_gets_them() {
+        let entry = |defaults: Value| json!({"providers": {"acme": {"protocol": CHAT, "base_url": "https://api.acme.test/v1", "auth": {"type": "none"}, "fetch_models": false, "model_defaults": defaults, "model_metadata": {"old": {}}}}});
+        for (defaults, known) in [(json!({LIMIT_FIELD: NEW_LIMIT}), true), (json!(null), true), (json!({"context_window": 9000}), false)] {
+            let mut s = entry(defaults.clone());
+            write_custom_provider(&mut s, &custom(&ids(&["old", "new"]), CHAT, false)).unwrap();
+            let models = &s["providers"]["acme"]["model_metadata"];
+            assert_eq!((models["new"]["context_window"].is_number(), &models["old"]), (known, &json!({})), "{defaults}");
+        }
+    }
+
+    #[test]
+    fn a_new_provider_replaces_a_default_that_cannot_start() {
+        let provider = |name: &str, builtin: bool, connected: bool, model: Option<&str>| Provider {
+            name: name.into(),
+            label: name.into(),
+            builtin,
+            kind: Kind::Key,
+            connected,
+            key_hint: None,
+            base_url: None,
+            protocol: None,
+            model: model.map(str::to_string),
+            models: vec![],
+            login: None,
+            oauth: false,
+        };
+        let list = [provider("codex", true, true, None), provider("grok", true, false, Some("g")), provider("no-key", false, false, Some("a")), provider("corp", false, false, Some("c")), provider("good", false, true, Some("b")), provider("new", false, true, Some("org/m"))];
+        let next = |chosen: &str, gateway_refused: bool, name: &str| {
+            let s = json!({"provider": chosen, "providers": {
+                "no-key": {"auth": {"type": "command", "command": ["vouy", "provider-key", "no-key"]}},
+                "corp": {"auth": {"type": "command", "command": ["corp-login", "token"]}},
+            }});
+            default_instead(&s, gateway_refused, &list, name)
+        };
+        for chosen in ["no-key", "grok", "removed"] {
+            assert_eq!(next(chosen, false, "new").as_deref(), Some("new/org/m"), "{chosen}");
+        }
+        for chosen in ["good", "codex", "corp", "google"] {
+            assert_eq!(next(chosen, true, "new"), None, "{chosen}");
+        }
+        for chosen in ["", "gateway"] {
+            assert_eq!((next(chosen, false, "new"), next(chosen, true, "new").as_deref()), (None, Some("new/org/m")), "{chosen}");
+        }
+        assert_eq!((next("removed", false, "no-key"), next("removed", false, "codex")), (None, None));
+    }
+
+    #[test]
+    fn only_a_key_the_app_keeps_can_be_missing() {
+        for ours in [json!({"type": "bearer"}), json!({"type": "bearer", "env": "VOUY_TEST_NEVER_SET"}), json!({"type": "command", "command": ["vouy", "copilot-token"]})] {
+            assert!(needs_a_saved_key(&ours), "{ours}");
+        }
+        for other in [json!({"type": "none"}), json!({"type": "bearer", "env": "PATH"}), json!({"type": "command", "command": ["corp-login"]}), json!(null)] {
+            assert!(!needs_a_saved_key(&other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_key_the_engine_cannot_send_is_refused() {
+        assert!(check_key(" sk-abc_123+/=~ ").is_ok());
+        for bad in ["sk abc", "sk-\u{e9}", "sk-\nabc", "\u{201c}sk\u{201d}"] {
+            assert!(check_key(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_settings_file_with_a_mistake_is_refused() {
+        assert_eq!(settings_from(" \n"), Ok(json!({"models": {}, "providers": {}})));
+        assert_eq!(settings_from("{\"theme\": 1}"), Ok(json!({"theme": 1})));
+        for bad in ["{\"providers\": {},}", "[]", "null"] {
+            assert!(settings_from(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_list_the_engine_would_refuse_is_not_saved() {
+        let chat = "openai-chat-completions";
+        assert!(write_custom_provider(&mut json!({}), &custom(&[], chat, true)).is_err());
+        assert!(write_custom_provider(&mut json!({}), &custom(&ids(&[" ", "a\nb"]), chat, true)).is_err());
+        let many: Vec<String> = (0..MAX_MODELS + 1).map(|n| format!("m{n}")).collect();
+        assert_eq!(write_custom_provider(&mut json!({}), &custom(&many, chat, true)).unwrap_err(), TOO_MANY_MODELS);
+        assert!(write_custom_provider(&mut json!({}), &custom(&many[1..], chat, true)).is_ok());
+        let long: Vec<String> = (0..70).map(|n| format!("{n}{}", "x".repeat(1000))).collect();
+        assert_eq!(write_custom_provider(&mut json!({}), &custom(&long, chat, true)).unwrap_err(), TOO_MANY_MODELS);
+        let full: Map<String, Value> = (0..MAX_PROVIDERS).map(|n| (format!("p{n}"), json!({}))).collect();
+        assert!(check_room(&json!({"providers": full}), "acme").is_err());
+        assert!(check_room(&json!({"providers": full}), "p1").is_ok());
+        assert!(check_room(&json!({}), "acme").is_ok());
+    }
+
+    #[test]
+    fn only_a_custom_provider_can_be_edited() {
+        let provider = |name: &str, builtin: bool, models: &[&str]| Provider {
+            name: name.into(),
+            label: name.into(),
+            builtin,
+            kind: Kind::Key,
+            connected: true,
+            key_hint: None,
+            base_url: None,
+            protocol: None,
+            model: None,
+            models: ids(models),
+            login: None,
+            oauth: false,
+        };
+        assert!(is_custom(&provider("acme", false, &[])) && is_custom(&provider("deepseek", false, &["mine"])));
+        let at = |url: &str| is_custom(&Provider { base_url: Some(url.into()), ..provider("deepseek", false, &[]) });
+        assert!(at("https://proxy.example.com/v1") && !at("https://api.deepseek.com/v1"));
+        for other in [provider("deepseek", false, &[]), provider("codex", true, &[]), provider("openrouter", false, &["a"]), provider("claude-code", false, &[])] {
+            assert!(!is_custom(&other), "{}", other.name);
         }
     }
 

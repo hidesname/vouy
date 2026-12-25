@@ -12,7 +12,7 @@ use crate::studio::ui::tip;
 use crate::theme::Theme;
 use crate::threads::{self, Project, Thread};
 use crate::ui::text_input::{InputEvent, TextInput};
-use crate::ui::{button, icon, icon_button};
+use crate::ui::{button, icon, icon_button, pick_box};
 use crate::view_profile::Dialog;
 use crate::view_settings::Section;
 
@@ -244,7 +244,6 @@ impl VouyApp {
                     .child(button("ar-delete", tr("Delete"), false, cx).text_color(t.danger).on_click(cx.listener(move |this, _, window, cx| this.ask(Dialog::DeleteChats(ids2.clone()), window, cx))))
             });
 
-        let tick = |on: bool| div().size(px(17.)).flex().flex_none().items_center().justify_center().rounded(px(6.)).bg(if on { t.selected } else { t.hover }).when(on, |d| d.child(icon("check", 12., t.text)));
         let bar = div()
             .pb(px(10.))
             .flex()
@@ -265,7 +264,7 @@ impl VouyApp {
                         .hover(|s| s.bg(t.hover))
                         .text_size(px(13.))
                         .text_color(t.soft)
-                        .child(tick(all_on))
+                        .child(pick_box(all_on, cx))
                         .child(tr("Select all"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if all_on {
@@ -399,7 +398,7 @@ impl VouyApp {
                                     .flex_none()
                                     .items_center()
                                     .justify_center()
-                                    .child(div().size(px(17.)).flex().items_center().justify_center().rounded(px(6.)).bg(if on { t.selected } else { t.hover }).when(on, |d| d.child(icon("check", 12., t.text))))
+                                    .child(pick_box(on, cx))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         if !this.side.archive.picked.remove(&pick) {

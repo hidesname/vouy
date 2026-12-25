@@ -167,6 +167,9 @@ pub struct VouyApp {
     pub(crate) sub: crate::view_subchat::SubChats,
     pub(crate) sidebar_scroll: crate::ui::smooth_scroll::SmoothScroll,
     pub last_config: Vec<ConfigOption>,
+    pub(crate) reload: Option<crate::reload::Reload>,
+    pub(crate) modes_before: HashMap<String, String>,
+    pub(crate) mode_picks_waiting: usize,
     pub search: Entity<TextInput>,
     pub rename_input: Entity<TextInput>,
     pub renaming: Option<String>,
@@ -225,9 +228,13 @@ pub struct VouyApp {
     pub(crate) memory_ui: crate::view_memory::MemoryUi,
     pub(crate) extras: crate::extras::Extras,
     pub(crate) undo: crate::view_checkpoints::Undo,
-    starting: Option<Arc<String>>,
+    pub(crate) starting: Option<Arc<String>>,
     pub(crate) needs_provider: bool,
     _subs: Vec<Subscription>,
+}
+
+pub(crate) fn provider_of(model: &str) -> &str {
+    model.split_once('/').map_or("", |(provider, _)| provider)
 }
 
 fn attachment_image_mime(path: &std::path::Path) -> Option<&'static str> {
@@ -607,6 +614,9 @@ impl VouyApp {
             sub: crate::view_subchat::SubChats::new(cx),
             sidebar_scroll,
             last_config: vec![],
+            reload: None,
+            modes_before: HashMap::new(),
+            mode_picks_waiting: 0,
             search,
             searching: false,
             settings_open: false,
@@ -747,7 +757,7 @@ impl VouyApp {
     }
 
     pub fn title(&self) -> String {
-        self.session().and_then(|s| s.title.clone()).filter(|title| !threads::placeholder(title)).unwrap_or_else(|| crate::i18n::tr("New task"))
+        self.title_in_reload().or_else(|| self.session()?.title.clone()).filter(|title| !threads::placeholder(title)).unwrap_or_else(|| crate::i18n::tr("New task"))
     }
 
     pub fn is_empty_thread(&self) -> bool {
@@ -846,7 +856,7 @@ impl VouyApp {
                     }
                     Err(e) if app.active.is_none() && e.contains("AI_GATEWAY_API_KEY") => {
                         app.needs_provider = true;
-                        if crate::apple_fm::use_available_default() {
+                        if crate::config::use_connected_default() || crate::apple_fm::use_available_default() {
                             app.needs_provider = false;
                             app.start_draft(cx);
                         } else if !crate::config::has_connected_provider() {
@@ -1222,6 +1232,7 @@ impl VouyApp {
                 let ready = s.loaded;
                 app.sessions.insert(id.clone(), s);
                 app.touch(&id);
+                app.restore_mode(&id, cx);
                 app.checkpoint_load(&id, cx);
                 app.sub_watch(&id, cx);
                 if app.active.as_ref() == Some(&id) {
@@ -1252,6 +1263,9 @@ impl VouyApp {
             cx.notify();
             return;
         }
+        if self.send_after_reload(&text, cx) {
+            return;
+        }
         let Some(id) = self.active.clone().filter(|id| self.sessions.contains_key(id)) else {
             self.engine_error.get_or_insert_with(|| "Getting your workspace ready. Send again in a moment.".into());
             if self.active.is_none() {
@@ -1261,8 +1275,13 @@ impl VouyApp {
             return;
         };
         // Still being read: the message stays in the box and goes out by itself.
+        let reloading = self.reloading_chat();
         if let Some(waiting) = self.opening.get_mut(&id) {
-            *waiting = Some(text);
+            if reloading {
+                self.engine_error = Some(crate::i18n::tr("Reconnecting. Send again in a moment."));
+            } else {
+                *waiting = Some(text);
+            }
             cx.notify();
             return;
         }
@@ -1290,8 +1309,9 @@ impl VouyApp {
             return;
         }
 
-        if self.sessions.get(&id).is_some_and(|s| !s.loaded && !s.draft) {
-            self.engine_error = Some(crate::i18n::tr("Reopen this task to retry loading before sending."));
+        if let Some(s) = self.sessions.get(&id).filter(|s| !s.loaded && !s.draft) {
+            let failed = matches!(s.items.last(), Some(Item::Error(_)));
+            self.engine_error = Some(crate::i18n::tr(if failed { "Reopen this task to retry loading before sending." } else { "Reconnecting. Send again in a moment." }));
             cx.notify();
             return;
         }
@@ -1788,12 +1808,15 @@ impl VouyApp {
         if self.catalog_at.is_some_and(|t| t.elapsed().as_secs() < 60) {
             return;
         }
-        self.catalog_at = Some(Instant::now());
+        let asked = Some(Instant::now());
+        self.catalog_at = asked;
         cx.spawn(async move |this, cx| {
             let live = cx.background_executor().spawn(async { crate::model_catalog::fetch() }).await;
-            let _ = this.update(cx, |_, cx| {
-                cx.set_global(live);
-                cx.notify();
+            let _ = this.update(cx, |app, cx| {
+                if app.catalog_at == asked {
+                    cx.set_global(live);
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -2626,10 +2649,10 @@ impl VouyApp {
             self.config(category).cloned()
         };
         let Some(opt) = opt else { return false };
-        let value = if category == "mode" {
-            pick_permission_mode(&opt.options, arg)
-        } else {
-            pick_choice(&opt.options, arg)
+        let value = match category {
+            "mode" => pick_permission_mode(&opt.options, arg),
+            "model" => pick_choice(&crate::view_chat::merged_models(&opt.options, cx.global::<crate::model_catalog::Live>(), &opt.current), arg).or_else(|| pick_choice(&opt.options, arg)),
+            _ => pick_choice(&opt.options, arg),
         };
         let Some(value) = value else {
             self.engine_error = Some(crate::tf!("No {setting} matches \"{value}\"", setting = opt.name.to_lowercase(), value = arg));
@@ -2656,6 +2679,10 @@ impl VouyApp {
         if !keep_open {
             self.menu = None;
         }
+        if self.set_after_reload(&config_id, &value, cx) {
+            cx.notify();
+            return;
+        }
         let Some(s) = self.active.as_ref().and_then(|id| self.sessions.get_mut(id)) else { return };
         let Some(c) = s.config.iter().find(|c| c.id == config_id) else { return };
         if c.category == "model" {
@@ -2663,6 +2690,7 @@ impl VouyApp {
             return;
         }
         let remember = c.category != "thought_level";
+        let mode_pick = usize::from(c.category == "mode");
         if c.category == "thought_level" {
             if let Some(opt) = s.config.iter_mut().find(|c| c.id == config_id) {
                 opt.current = value.clone();
@@ -2671,10 +2699,12 @@ impl VouyApp {
         }
         let engine = s.engine.clone();
         let sid = s.id.clone();
+        self.mode_picks_waiting += mode_pick;
         let reply = engine.call("session/set_config_option", json!({"sessionId": sid, "configId": config_id, "value": value}));
         cx.spawn(async move |this, cx| {
             let result = reply.await.unwrap_or_else(|_| Err(crate::i18n::tr("Session disconnected")));
             let _ = this.update(cx, |app, cx| {
+                app.mode_picks_waiting -= mode_pick;
                 let active = app.active.as_deref() == Some(&sid);
                 let Some(session) = app.sessions.get_mut(&sid).filter(|s| s.engine.key == engine.key) else { return };
                 match result {
@@ -2720,9 +2750,29 @@ impl VouyApp {
             cx.notify();
             return;
         }
-        let Some(s) = self.active.as_ref().and_then(|id| self.sessions.get_mut(id)) else { return };
-        let model_config_id = s.config.iter().find(|c| c.category == "model").map(|c| c.id.clone());
-        let old_model = s.config.iter().find(|c| c.category == "model").map(|c| c.current.clone());
+        if self.pick_after_reload(&model) {
+            cx.notify();
+            return;
+        }
+        if let Some(s) = self.session()
+            && let Some(used) = s.config.iter().find(|c| c.category == "model").map(|c| c.current.clone())
+            && !s.engine.knows(provider_of(&model))
+        {
+            return self.pick_on_fresh_engine(model, &used, cx);
+        }
+        self.change_model(model, cx).detach();
+    }
+
+    pub(crate) fn change_model(&mut self, model: String, cx: &mut Context<Self>) -> gpui::Task<bool> {
+        let Some(s) = self.active.as_ref().and_then(|id| self.sessions.get_mut(id)) else { return gpui::Task::ready(false) };
+        let Some((model_config_id, used)) = s.config.iter().find(|c| c.category == "model").map(|c| (c.id.clone(), c.current.clone())) else {
+            if !self.active.as_ref().is_some_and(|id| self.opening.contains_key(id)) {
+                self.engine_error = Some(crate::i18n::tr("Reopen this task to retry loading before sending."));
+            }
+            cx.notify();
+            return gpui::Task::ready(false);
+        };
+        let old_model = Some(used);
         let engine = s.engine.clone();
         let sid = s.id.clone();
         for c in s.config.iter_mut() {
@@ -2731,18 +2781,19 @@ impl VouyApp {
             }
         }
         s.usage = None;
+        s.model_asked = Some(model.clone());
         self.last_config = s.config.clone();
         cx.notify();
-        let Some(model_config_id) = model_config_id else { return };
         cx.spawn(async move |this, cx| {
             let model_result = engine
                 .request("session/set_config_option", json!({"sessionId": sid, "configId": model_config_id, "value": model}))
                 .await;
             let final_result = model_result;
-            let _ = this.update(cx, |app, cx| {
-                if !app.sessions.get(&sid).is_some_and(|s| s.engine.key == engine.key && s.config.iter().any(|c| c.category == "model" && c.current == model)) {
-                    return;
+            this.update(cx, |app, cx| {
+                if !app.sessions.get(&sid).is_some_and(|s| s.engine.key == engine.key && s.model_asked.as_ref() == Some(&model)) {
+                    return false;
                 }
+                let changed = final_result.is_ok();
                 match final_result {
                     Ok(value) => {
                         let _ = crate::db::set_pref("last_model", json!(model));
@@ -2777,9 +2828,10 @@ impl VouyApp {
                     }
                 }
                 cx.notify();
-            });
+                changed
+            })
+            .unwrap_or(false)
         })
-        .detach();
     }
 
     pub fn answer(&mut self, option: Option<String>, cx: &mut Context<Self>) {

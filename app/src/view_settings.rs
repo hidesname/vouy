@@ -1,13 +1,14 @@
 use gpui::{Anchor, AnyElement, AppContext, Context, Entity, Focusable, IntoElement, ParentElement, SharedString, Styled, Subscription, anchored, deferred, div, prelude::*, px};
 
 use crate::app::VouyApp;
-use crate::config::{self, Kind, PROTOCOLS, Provider};
+use crate::config::{self, Kind, Provider};
 use crate::engine;
 use crate::oauth;
 use crate::i18n::{self, tr};
+use crate::model_catalog::Live;
 use crate::theme::Theme;
 use crate::ui::text_input::{InputEvent, TextInput};
-use crate::ui::{button, chip, field, icon, icon_button, menu_item, spacer, spinner, toggle};
+use crate::ui::{button, chip, field, icon, icon_button, menu_item, spinner, toggle};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Section {
@@ -32,9 +33,8 @@ pub struct Prefs {
     pub active: Option<String>,
     pub providers: Vec<Provider>,
     pub key_for: Option<String>,
-    pub adding: bool,
-    pub protocol: usize,
-    pub needs_key: bool,
+    pub form: crate::view_provider::Form,
+    pub scroll: gpui::ScrollHandle,
     pub signing_in: Option<String>,
     pub scans: Option<Vec<crate::import::SourceScan>>,
     pub importing: bool,
@@ -43,9 +43,6 @@ pub struct Prefs {
     pub engine_path: String,
     pub engine_version: Option<String>,
     pub key: Entity<TextInput>,
-    pub name: Entity<TextInput>,
-    pub url: Entity<TextInput>,
-    pub model: Entity<TextInput>,
     pub proxy: Entity<TextInput>,
     pub no_proxy: Entity<TextInput>,
     pub imessage: Entity<TextInput>,
@@ -69,9 +66,6 @@ pub struct Prefs {
 impl Prefs {
     pub fn new(cx: &mut Context<VouyApp>) -> (Self, Vec<Subscription>) {
         let key = cx.new(|cx| TextInput::new("Paste API key", cx).translated().masked());
-        let name = cx.new(|cx| TextInput::new("openrouter", cx));
-        let url = cx.new(|cx| TextInput::new("http(s)://api.example.com/v1", cx));
-        let model = cx.new(|cx| TextInput::new("model-id", cx));
         let proxy = cx.new(|cx| TextInput::new("http://127.0.0.1:8080", cx));
         let no_proxy = cx.new(|cx| TextInput::new("localhost,127.0.0.1", cx));
         let imessage = cx.new(|cx| {
@@ -96,13 +90,12 @@ impl Prefs {
         let hex = cx.new(|cx| TextInput::new("#4f8cff", cx));
         let search = cx.new(|cx| TextInput::new("Search settings...", cx).translated());
         let provider_search = cx.new(|cx| TextInput::new("Search providers...", cx).translated());
-        let mut subs = vec![
-            cx.subscribe(&key, |this, _, ev: &InputEvent, cx| match ev {
-                InputEvent::Submit(_) => this.save_key(cx),
-                _ => cx.notify(),
-            }),
-        ];
-        for e in [&name, &url, &model, &proxy, &no_proxy, &imessage, &email_to, &email_from, &remote_pw, &inst_name, &inst_url, &inst_token, &hex, &search, &provider_search] {
+        let (form, mut subs) = crate::view_provider::Form::new(cx);
+        subs.push(cx.subscribe(&key, |this, _, ev: &InputEvent, cx| match ev {
+            InputEvent::Submit(_) => this.save_key(cx),
+            _ => cx.notify(),
+        }));
+        for e in [&proxy, &no_proxy, &imessage, &email_to, &email_from, &remote_pw, &inst_name, &inst_url, &inst_token, &hex, &search, &provider_search] {
             subs.push(cx.subscribe(e, |_, _, _: &InputEvent, cx| cx.notify()));
         }
         let (active, providers) = config::providers();
@@ -112,9 +105,8 @@ impl Prefs {
                 active,
                 providers,
                 key_for: None,
-                adding: false,
-                protocol: 0,
-                needs_key: true,
+                form,
+                scroll: gpui::ScrollHandle::new(),
                 signing_in: None,
                 scans: None,
                 importing: false,
@@ -123,9 +115,6 @@ impl Prefs {
                 engine_path: String::new(),
                 engine_version: None,
                 key,
-                name,
-                url,
-                model,
                 proxy,
                 no_proxy,
                 imessage,
@@ -152,6 +141,9 @@ impl Prefs {
 impl VouyApp {
     pub fn show_settings(&mut self, section: Section, cx: &mut Context<Self>) {
         self.remember_place();
+        if !self.settings_open || self.ext.open || self.prefs.section != section {
+            self.prefs.scroll = gpui::ScrollHandle::new();
+        }
         self.settings_open = true;
         self.ext.open = false;
         self.crew.open = false;
@@ -162,6 +154,9 @@ impl VouyApp {
         self.menu = None;
         self.prefs.section = section;
         self.prefs.status = None;
+        if self.prefs.form.open {
+            self.close_provider_form(cx);
+        }
         if section == Section::Import && !self.prefs.importing {
             self.prefs.scans = None;
             self.prefs.importing = true;
@@ -212,7 +207,7 @@ impl VouyApp {
         self.prefs.providers = providers;
     }
 
-    fn done(&mut self, res: Result<(), String>, ok: &str, restart: bool, cx: &mut Context<Self>) {
+    pub(crate) fn done(&mut self, res: Result<(), String>, ok: &str, restart: bool, cx: &mut Context<Self>) {
         let succeeded = res.is_ok();
         self.prefs.status = match res {
             Ok(()) => if ok.trim().is_empty() { None } else { Some((true, tr(ok))) },
@@ -233,6 +228,8 @@ impl VouyApp {
         if res.is_ok() {
             self.prefs.key_for = None;
             self.prefs.key.update(cx, |i, cx| i.clear(cx));
+            self.catalog_at = None;
+            config::use_if_default_cannot_start(&name, self.needs_provider);
         }
         self.done(res, "Key saved on this device", true, cx);
     }
@@ -391,23 +388,6 @@ impl VouyApp {
         }
     }
 
-    fn add_provider(&mut self, cx: &mut Context<Self>) {
-        let name = self.prefs.name.read(cx).text().to_string();
-        let url = self.prefs.url.read(cx).text().to_string();
-        let model = self.prefs.model.read(cx).text().to_string();
-        let res = config::add_provider(&name, &url, PROTOCOLS[self.prefs.protocol].0, &model, self.prefs.needs_key);
-        if res.is_ok() {
-            self.prefs.adding = false;
-            for i in [self.prefs.name.clone(), self.prefs.url.clone(), self.prefs.model.clone()] {
-                i.update(cx, |i, cx| i.clear(cx));
-            }
-            if self.prefs.needs_key {
-                self.prefs.key_for = Some(name.trim().to_string());
-            }
-        }
-        self.done(res, "Provider added", true, cx);
-    }
-
     pub fn set_language(&mut self, code: Option<&'static str>, cx: &mut Context<Self>) {
         let _ = config::set_language(code);
         i18n::set_language(code);
@@ -543,7 +523,7 @@ impl VouyApp {
             .child(right)
     }
 
-    fn link(&self, id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, strong: bool, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    pub(crate) fn link(&self, id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, strong: bool, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let t = *Theme::get(cx);
         div()
             .id(id)
@@ -569,21 +549,30 @@ impl VouyApp {
 
     fn provider_row(&self, p: &Provider, cx: &mut Context<Self>) -> AnyElement {
         let t = *Theme::get(cx);
+        let models = match p.models.as_slice() {
+            [] => String::new(),
+            [one] => format!("  ·  {one}"),
+            many => format!("  ·  {}", crate::tf!("{n} models", n = many.len())),
+        };
         let sub = match p.kind {
             Kind::Account => Some(match (p.connected, &p.model) {
                 (true, Some(m)) => format!("{}  ·  {m}", tr("Signed in")),
                 (true, None) => tr("Signed in"),
                 _ => tr("Not signed in"),
             }),
-            Kind::Key => Some(format!("{}{}", p.base_url.as_deref().map(Self::host).unwrap_or_default(), match &p.key_hint {
+            Kind::Key => Some(format!("{}{}{models}", p.base_url.as_deref().map(Self::host).unwrap_or_default(), match &p.key_hint {
                 Some(h) => format!("  ·  {} {h}", tr("key")),
                 None if p.connected => format!("  ·  {}", tr("key from environment")),
                 None => format!("  ·  {}", tr("no key yet")),
             })),
-            Kind::Local => Some(format!("{}  ·  {}", p.base_url.as_deref().map(Self::host).unwrap_or_default(), tr("no key needed"))),
+            Kind::Local => Some(format!("{}  ·  {}{models}", p.base_url.as_deref().map(Self::host).unwrap_or_default(), tr("no key needed"))),
         };
         let n = p.name.clone();
         let mut right = div().flex().items_center();
+        if config::is_custom(p) {
+            let saved = p.clone();
+            right = right.child(self.link(SharedString::from(format!("edit-{n}")), tr("Edit"), false, cx).on_click(cx.listener(move |this, _, _, cx| this.open_provider_form(Some(&saved), cx))));
+        }
         match p.kind {
             Kind::Account => {
                 if self.prefs.signing_in.as_deref() == Some(p.name.as_str()) {
@@ -616,6 +605,11 @@ impl VouyApp {
             let n3 = n.clone();
             right = right.child(icon_button(SharedString::from(format!("rm-{n}")), "trash", 15., cx, cx.listener(move |this, _, _, cx| {
                 let res = config::remove_provider(&n3);
+                if res.is_ok() {
+                    this.catalog_at = None;
+                    this.prefs.key_for.take_if(|name| *name == n3);
+                    cx.update_global::<Live, _>(|live, _| live.replace(&n3, vec![]));
+                }
                 this.done(res, "Provider removed", true, cx);
             })));
         }
@@ -624,8 +618,10 @@ impl VouyApp {
         let label = if p.builtin { p.label.clone() } else { config::PRESETS.iter().find(|x| x.name == p.name).map(|x| x.label.to_string()).unwrap_or_else(|| p.label.clone()) };
         let row = self.row(label, sub, right.into_any_element(), cx);
         div()
+            .relative()
             .flex()
             .flex_col()
+            .children(self.bring_landed(&p.name))
             .child(div().w_full().min_w_0().flex().items_center().gap(px(12.)).child(lead).child(row.flex_1().min_w_0()))
             .when(editing, |d| {
                 d.when_some(config::provider_console(&p.name), |d,url| {
@@ -673,62 +669,6 @@ impl VouyApp {
         let lead = self.lead(name, p.model, cx);
         let row = self.row(p.label, Some(host), right.into_any_element(), cx);
         div().flex().items_center().gap(px(12.)).child(lead).child(row.flex_1()).into_any_element()
-    }
-
-    fn add_form(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = *Theme::get(cx);
-        let label = |s: &'static str| div().text_size(px(12.)).text_color(t.muted).child(tr(s));
-        let mut seg = div().flex().p(px(3.)).gap(px(2.)).rounded(px(16.)).bg(t.field);
-        for (i, (_, name)) in PROTOCOLS.iter().enumerate() {
-            let on = self.prefs.protocol == i;
-            seg = seg.child(
-                div()
-                    .id(("proto", i))
-                    .flex_1()
-                    .h(px(28.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .text_size(px(12.5))
-                    .text_color(if on { t.text } else { t.muted })
-                    .when(on, |d| d.bg(t.selected))
-                    .when(!on, |d| d.hover(|s| s.text_color(t.text)))
-                    .child(tr(name))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.prefs.protocol = i;
-                        cx.notify();
-                    })),
-            );
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .pb(px(26.))
-            .child(div().text_size(px(14.)).text_color(t.text).child(tr("Add a provider")))
-            .child(div().flex().flex_col().gap(px(6.)).child(label("Format")).child(seg))
-            .child(div().flex().gap(px(10.)).child(div().flex_1().flex().flex_col().gap(px(6.)).child(label("Name")).child(field(&self.prefs.name, cx))).child(div().flex_1().flex().flex_col().gap(px(6.)).child(label("Model")).child(field(&self.prefs.model, cx))))
-            .child(div().flex().flex_col().gap(px(6.)).child(label("Base URL")).child(field(&self.prefs.url, cx)))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(toggle("needs-key", self.prefs.needs_key, cx).on_click(cx.listener(|this, _, _, cx| {
-                        this.prefs.needs_key = !this.prefs.needs_key;
-                        cx.notify();
-                    })))
-                    .child(div().text_size(px(13.)).text_color(t.soft).child(tr("Needs an API key")))
-                    .child(spacer())
-                    .child(button("add-cancel", tr("Cancel"), false, cx).on_click(cx.listener(|this, _, _, cx| {
-                        this.prefs.adding = false;
-                        cx.notify();
-                    })))
-                    .child(button("add-save", tr("Add provider"), true, cx).on_click(cx.listener(|this, _, _, cx| this.add_provider(cx)))),
-            )
-            .into_any_element()
     }
 
     pub fn refresh_cli_status(&mut self, cx: &mut Context<Self>) {
@@ -985,19 +925,7 @@ impl VouyApp {
         if !rows.is_empty() {
             out.push(self.group("API keys", rows, cx));
         }
-        if self.prefs.adding {
-            out.push(self.add_form(cx));
-        } else {
-            out.push(
-                div()
-                    .child(self.link("add-provider", tr("Add a custom provider"), false, cx).on_click(cx.listener(|this, _, window, cx| {
-                        this.prefs.adding = true;
-                        window.focus(&this.prefs.name.focus_handle(cx), cx);
-                        cx.notify();
-                    })))
-                    .into_any_element(),
-            );
-        }
+        out.push(div().flex().child(self.link("add-provider", tr("Add a custom provider"), false, cx).on_click(cx.listener(|this, _, _, cx| this.open_provider_form(None, cx)))).into_any_element());
         out
     }
 
@@ -2860,10 +2788,12 @@ impl VouyApp {
         };
         let body = crate::ui::appear(SharedString::from(format!("set-{:?}", self.prefs.section)), div().flex().flex_col().children(body), 6.).into_any_element();
         let status = self.prefs.status.clone();
-        div()
+        let page = div()
             .id("settings")
             .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.prefs.scroll)
             .child(
                 div()
                     .w_full()
@@ -2886,7 +2816,20 @@ impl VouyApp {
                             .child(msg)
                     }))
                     .child(body),
-            )
+            );
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .on_key_up(cx.listener(|this, ev: &gpui::KeyUpEvent, _, _| {
+                if ev.keystroke.key == "enter" {
+                    this.provider_form_key_up();
+                }
+            }))
+            .child(page)
+            .children(self.render_provider_form(cx))
             .into_any_element()
     }
 }

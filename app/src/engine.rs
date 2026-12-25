@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex};
 use futures::channel::{mpsc, oneshot};
 use serde_json::{Value, json};
 
+use crate::i18n::tr;
+
 pub enum Incoming {
     Notification { method: String, params: Value },
     Request { id: Value, method: String, params: Value },
@@ -26,9 +28,33 @@ pub struct Engine {
     stderr: Arc<Mutex<String>>,
     /// The folder and memory text this engine was given.
     memory: Mutex<(String, String)>,
+    providers: Mutex<Value>,
 }
 
 static KEYS: AtomicU64 = AtomicU64::new(1);
+
+fn worded(error: &str) -> String {
+    let says = |code: &str, sentence: &str| error == code || error.starts_with(sentence);
+    if says("ConfiguredProviderChanged", "This session's custom connection changed") {
+        tr("This chat's provider was changed. Change it back or start a new task.")
+    } else if says("ConfiguredProviderRemoved", "This session's custom connection is no longer") {
+        tr("This chat's provider was removed. Add it back or start a new task.")
+    } else {
+        error.to_string()
+    }
+}
+
+fn same_entry(provider: &str, given: &Value, saved: &Value) -> bool {
+    saved.get(provider).is_none_or(|entry| given.get(provider) == Some(entry))
+}
+
+fn lost_entry(provider: &str, given: &Value, saved: &Value) -> Option<&'static str> {
+    let entry = given.get(provider)?;
+    match saved.get(provider) {
+        None => Some("ConfiguredProviderRemoved"),
+        Some(now) => ["protocol", "base_url", "auth"].iter().any(|part| now[*part] != entry[*part]).then_some("ConfiguredProviderChanged"),
+    }
+}
 
 pub fn binary() -> PathBuf {
     if let Ok(p) = std::env::var("VOUY_BIN") {
@@ -74,6 +100,21 @@ pub fn command() -> Command {
 
 fn read_json(path: PathBuf) -> Value {
     std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)
+}
+
+pub fn proxy_env() -> Vec<(String, String)> {
+    let mut env = vec![];
+    let proxy = &read_json(crate::config::dir().join("desktop.json"))["proxy"];
+    if let Some(url) = proxy["url"].as_str().filter(|u| !u.is_empty()) {
+        for n in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"] {
+            env.push((n.into(), url.into()));
+        }
+    }
+    if let Some(np) = proxy["noProxy"].as_str().filter(|u| !u.is_empty()) {
+        env.push(("no_proxy".into(), np.into()));
+        env.push(("NO_PROXY".into(), np.into()));
+    }
+    env
 }
 
 fn environment() -> Vec<(String, String)> {
@@ -128,16 +169,7 @@ fn environment() -> Vec<(String, String)> {
             }
         }
     }
-    let proxy = &read_json(dir.join("desktop.json"))["proxy"];
-    if let Some(url) = proxy["url"].as_str().filter(|u| !u.is_empty()) {
-        for n in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"] {
-            env.push((n.into(), url.into()));
-        }
-    }
-    if let Some(np) = proxy["noProxy"].as_str().filter(|u| !u.is_empty()) {
-        env.push(("no_proxy".into(), np.into()));
-        env.push(("NO_PROXY".into(), np.into()));
-    }
+    env.extend(proxy_env());
     env.push((
         "VOUY_TRIVIAL_FAST_PATH".into(),
         if crate::config::trivial_fast_path_enabled() { "1".into() } else { "0".into() },
@@ -173,7 +205,7 @@ fn writer(mut stdin: ChildStdin) -> std::sync::mpsc::Sender<Vec<u8>> {
 impl Engine {
     /// Holds a task's place while its real engine starts. Every request fails at once.
     pub fn standin() -> Arc<Self> {
-        Arc::new(Self { key: KEYS.fetch_add(1, Ordering::Relaxed), lines: Mutex::default(), child: Mutex::default(), pending: Arc::default(), next: AtomicU64::new(1), stderr: Arc::default(), memory: Mutex::default() })
+        Arc::new(Self { key: KEYS.fetch_add(1, Ordering::Relaxed), lines: Mutex::default(), child: Mutex::default(), pending: Arc::default(), next: AtomicU64::new(1), stderr: Arc::default(), memory: Mutex::default(), providers: Mutex::default() })
     }
 
     /// An engine that answers nothing.
@@ -181,7 +213,7 @@ impl Engine {
     pub fn mute() -> Arc<Self> {
         let mut child = std::process::Command::new("sleep").arg("20").stdin(Stdio::piped()).spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
-        Arc::new(Self { key: 0, lines: Mutex::new(Some(writer(stdin))), child: Mutex::new(Some(child)), pending: Arc::default(), next: AtomicU64::new(1), stderr: Arc::default(), memory: Mutex::default() })
+        Arc::new(Self { key: 0, lines: Mutex::new(Some(writer(stdin))), child: Mutex::new(Some(child)), pending: Arc::default(), next: AtomicU64::new(1), stderr: Arc::default(), memory: Mutex::default(), providers: Mutex::default() })
     }
 
     pub fn spawn(tx: mpsc::UnboundedSender<(u64, Incoming)>) -> Result<Arc<Self>, String> {
@@ -199,7 +231,7 @@ impl Engine {
         let key = KEYS.fetch_add(1, Ordering::Relaxed);
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> = Arc::default();
         let stderr = Arc::new(Mutex::new(String::new()));
-        let engine = Arc::new(Self { key, lines: Mutex::new(Some(writer(stdin))), child: Mutex::new(Some(child)), pending: pending.clone(), next: AtomicU64::new(1), stderr: stderr.clone(), memory: Mutex::default() });
+        let engine = Arc::new(Self { key, lines: Mutex::new(Some(writer(stdin))), child: Mutex::new(Some(child)), pending: pending.clone(), next: AtomicU64::new(1), stderr: stderr.clone(), memory: Mutex::default(), providers: Mutex::default() });
         {
             let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
             live.retain(|e| e.strong_count() > 0);
@@ -255,7 +287,7 @@ impl Engine {
                             let res = if msg.get("error").is_none_or(Value::is_null) {
                                 Ok(msg.remove("result").unwrap_or_default())
                             } else {
-                                Err(msg["error"]["message"].as_str().unwrap_or("Request failed").to_string())
+                                Err(worded(msg["error"]["message"].as_str().unwrap_or("Request failed")))
                             };
                             let _ = done.send(res);
                         }
@@ -317,6 +349,7 @@ impl Engine {
         *self.memory.lock().unwrap() = (cwd.to_string(), memory.clone());
         let cloud = crate::toolkit::icloud_note(cwd);
         let tools = tools();
+        *self.providers.lock().unwrap() = crate::config::provider_entries();
         self.request(
             "initialize",
             json!({
@@ -332,6 +365,14 @@ impl Engine {
     pub fn memory_stale(&self) -> bool {
         let (cwd, sent) = self.memory.lock().unwrap().clone();
         crate::memory::host_instructions(&cwd) != sent
+    }
+
+    pub fn knows(&self, provider: &str) -> bool {
+        same_entry(provider, &self.providers.lock().unwrap(), &crate::config::provider_entries())
+    }
+
+    pub fn lost_provider(&self, provider: &str) -> Option<String> {
+        lost_entry(provider, &self.providers.lock().unwrap(), &crate::config::provider_entries()).map(worded)
     }
 
     pub fn stop(&self) {
@@ -729,6 +770,30 @@ mod tests {
         for own in ["bg_task", crate::toolkit::GATEWAY] {
             assert!(names.contains(&own), "{own}");
         }
+    }
+
+    #[test]
+    fn a_chat_knows_the_providers_its_engine_was_given() {
+        let entry = |url: &str, model: &str| json!({"protocol": "p", "base_url": url, "auth": {"type": "none"}, "model_metadata": {model: {}}});
+        let given = json!({"same": entry("u", "a"), "models": entry("u", "a"), "moved": entry("u", "a"), "gone": entry("u", "a")});
+        let saved = json!({"same": entry("u", "a"), "models": entry("u", "b"), "moved": entry("other", "a"), "new": entry("u", "a")});
+        let knows = |name| same_entry(name, &given, &saved);
+        assert!(knows("same") && knows("gone") && knows("codex"));
+        assert!(!knows("models") && !knows("moved") && !knows("new"));
+        let lost = |name| lost_entry(name, &given, &saved);
+        assert_eq!((lost("same"), lost("models"), lost("new"), lost("codex")), (None, None, None, None));
+        assert_eq!((lost("moved"), lost("gone")), (Some("ConfiguredProviderChanged"), Some("ConfiguredProviderRemoved")));
+        assert!(same_entry("codex", &Value::Null, &Value::Null));
+    }
+
+    #[test]
+    fn a_chat_that_lost_its_provider_says_so_in_plain_words() {
+        let changed = worded("ConfiguredProviderChanged");
+        let removed = worded("ConfiguredProviderRemoved");
+        assert!(changed.contains(' ') && removed.contains(' ') && changed != removed);
+        assert_eq!(worded("This session's custom connection changed in ~/.vouy/settings.json or its mod."), changed);
+        assert_eq!(worded("This session's custom connection is no longer in ~/.vouy/settings.json."), removed);
+        assert_eq!(worded("Rate limited"), "Rate limited");
     }
 }
 

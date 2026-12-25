@@ -1275,8 +1275,11 @@ fn collect_remote_models() -> (Option<String>, Vec<Value>) {
     }
     for p in providers.iter().filter(|p| p.connected) {
         if let Some(m) = p.model.as_ref().filter(|s| !s.is_empty()) {
-            let full = if m.contains('/') { m.clone() } else { format!("{}/{m}", p.name) };
+            let full = if m.contains('/') && !p.models.contains(m) { m.clone() } else { format!("{}/{m}", p.name) };
             push_unique(full);
+        }
+        for m in &p.models {
+            push_unique(format!("{}/{m}", p.name));
         }
     }
     let settings_path = crate::config::dir().join("settings.json");

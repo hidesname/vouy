@@ -6,6 +6,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Custom Provider Pop-up:** "Add a custom provider" in Settings > Providers now opens a pop-up. One provider can hold several models: find them on the server, search and pick them, or type their IDs. Test checks the connection before you save.
+- **Edit Custom Providers:** Change the format, address, key or models of a provider you added, without removing it first.
+
+### Changed
+- **Model Menu:** A custom provider shows exactly the models you picked for it. A model without a known logo gets a neutral icon instead of a gap.
+
+### Fixed
+- **Custom Provider Addresses:** A pasted endpoint such as `/chat/completions` is cleaned up, `/v1` is added for the Anthropic format, and a name, address or model list the engine would refuse is caught before it is saved.
+- **Newer Models on Custom Providers:** OpenAI's newer models no longer refuse to answer, and short messages no longer fail with the Anthropic format. Test finds out which settings a server accepts.
+- **New Providers in an Open Chat:** A provider you just added can be picked in a chat that is already open. A message you send while the chat gets ready waits and goes to the model you picked.
+- **A Default Model That Cannot Start:** When the default model has no working provider, a custom provider you add becomes the default, and so does a provider with a suggested model once you save its key. Removing the default provider switches to another connected provider that has a model.
+- **Chats That Lost Their Provider:** A chat whose provider was changed or removed says so in plain words, and no longer shows "Opening task" forever.
+
 ## [0.1.41] - 2026-12-23
 
 ### Security

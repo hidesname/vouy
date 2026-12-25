@@ -128,7 +128,7 @@ impl VouyApp {
             .child(div().flex_1())
             .child(button("crew-draft-cancel", tr("Cancel"), false, cx).on_click(cx.listener(|this, _, _, cx| this.close_draft(cx))))
             .child(button("crew-draft-start", tr("Start"), true, cx).on_click(cx.listener(|this, _, _, cx| this.start_team_task(cx))));
-        sheet("crew-draft", tr("New team task"), body, foot, |this, cx| this.close_draft(cx), cx)
+        sheet("crew-draft", tr("New team task"), None, body, foot, |this, cx| this.close_draft(cx), cx)
     }
 
     /// One step on the line: who, what came of it, and how long it took.

@@ -25,6 +25,7 @@ impl VouyApp {
         let id = s.id.clone();
         let again = model.clone();
         if self.after_new_memory(&id, cx, move |app, cx| app.retry_with(again, cx)) {
+            self.hold_no_message();
             return;
         }
         let Some(s) = self.session() else { return };
