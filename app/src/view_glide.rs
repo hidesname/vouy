@@ -430,8 +430,6 @@ impl VouyApp {
             tr("You have the mouse")
         } else if g.busy {
             if g.doing.is_empty() { tr("Working…") } else { g.doing.clone() }
-        } else if g.speaking {
-            tr("Speaking…")
         } else if g.voice_live {
             tr(if g.dictating { "Dictation" } else { "Listening…" })
         } else {
@@ -575,8 +573,8 @@ impl VouyApp {
 
         if self.glide.voice_live {
             let now = voice::state();
-            self.glide.speaking = now.speaking;
-            self.glide.voice_level = if now.speaking { 0.42 } else { now.level };
+            self.glide.speaking = false;
+            self.glide.voice_level = now.level;
             if now.needs_model {
                 self.glide.block = Some(Block::Voice);
                 if !cfg!(windows) {
@@ -857,9 +855,6 @@ impl VouyApp {
                             }
                             Note::Event(Event::Did(what)) => app.glide.turns[asked].did.push(what),
                             Note::Event(Event::Say(said)) => {
-                                if speak_reply && app.glide.voice_live {
-                                    voice::say_more(&format!("{}\n", strip_markdown_for_speech(&said)));
-                                }
                                 match answer {
                                     Some(at) => app.glide.turns[at].text.push_str(&format!("\n{said}")),
                                     None => {
@@ -902,13 +897,9 @@ impl VouyApp {
                 match answer {
                     Some(at) if !failed => app.glide.turns[at].text = said,
                     _ => {
-                        if speak_reply && app.glide.voice_live {
-                            voice::say_more(&format!("{}\n", strip_markdown_for_speech(&said)));
-                        }
                         app.glide.turns.push(Said { user: false, text: said, did: Vec::new() });
                     }
                 }
-                voice::finish_saying();
                 app.fold_glide(cx);
                 wake();
                 cx.notify();
@@ -994,9 +985,7 @@ impl VouyApp {
                     .child(
                         button(
                             "glide-voice",
-                            if s.speaking {
-                                tr("Speaking")
-                            } else if s.voice_live {
+                            if s.voice_live {
                                 tr("Listening")
                             } else {
                                 tr("Talk live")

@@ -667,6 +667,8 @@ fn run_macos_single(action: &str, input: &Value) -> Value {
             let h = input["h"].as_f64().or_else(|| input["height"].as_f64()).unwrap_or(0.0);
             let label = input["text"].as_str().unwrap_or("Look here");
             let kind = if w > 0.0 && h > 0.0 { "box" } else { "circle" };
+            let ptr = json!({"op": "pointer", "x": x, "y": y, "label": ""});
+            let _ = crate::preview::glide_exec_action(&ptr.to_string());
             let ann = json!({"op": "annotate", "kind": kind, "x": x, "y": y, "w": w, "h": h, "text": label});
             let ok = crate::preview::glide_exec_action(&ann.to_string());
             json!({"ok": ok, "shown": action})

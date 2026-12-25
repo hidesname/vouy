@@ -16,11 +16,11 @@ const SHORT_FORMS: &[&str] = &[
     "mr", "mrs", "ms", "dr", "prof", "st", "vs", "etc", "e.g", "i.e", "no", "fig", "approx", "bzw", "z.b", "usw", "sr", "sra", "av", "ca",
 ];
 /// Shorter pieces wait for the next sentence, so the voice does not stutter.
-const LEAST: usize = 12;
+const LEAST: usize = 8;
 /// A long sentence is cut at a comma, or at a space if there is none.
-const MOST: usize = 220;
+const MOST: usize = 180;
 /// The very first piece may end at a comma, so the voice starts early.
-const FIRST: usize = 48;
+const FIRST: usize = 28;
 
 impl Splitter {
     pub fn push(&mut self, text: &str) -> Vec<String> {
@@ -175,7 +175,7 @@ pub struct EndOfSpeech {
     last_tick: Option<u64>,
 }
 
-pub const PAUSE: u64 = 300;
+pub const PAUSE: u64 = 280;
 
 impl EndOfSpeech {
     /// `now` in milliseconds. True once, when the utterance is over.

@@ -433,6 +433,8 @@ final class VoiceMouth: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendab
     private var busy = false
     private var now: AVSpeechUtterance?
     private var converter: AVAudioConverter?
+    private var cachedLang = ""
+    private var cachedVoice: AVSpeechSynthesisVoice?
     var language = "en-US"
     /// Plays a buffer and calls back once it was heard.
     var play: (AVAudioPCMBuffer, (() -> Void)?) -> Void = { _, done in done?() }
@@ -470,8 +472,14 @@ final class VoiceMouth: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendab
         piece &+= 1
         let mine = piece
         let u = AVSpeechUtterance(string: text)
-        u.voice = voicePick(language)
-        u.rate = AVSpeechUtteranceDefaultSpeechRate * 1.04
+        if cachedLang != language {
+            cachedLang = language
+            cachedVoice = voicePick(language)
+        }
+        u.voice = cachedVoice
+        u.rate = AVSpeechUtteranceDefaultSpeechRate * 1.18
+        u.preUtteranceDelay = 0
+        u.postUtteranceDelay = 0
         converter = nil
         now = u
         synth.write(u) { [weak self] buffer in
@@ -491,15 +499,15 @@ final class VoiceMouth: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendab
         play(out, nil)
     }
 
-    /// A short breath closes the sentence and tells when it was heard.
+    /// A tiny breath closes the sentence and tells when it was heard.
     private func end(_ mine: UInt64, _ turn: UInt64) {
         guard mine == piece, busy else { return }
         busy = false
         now = nil
         piece &+= 1
-        if let gap = AVAudioPCMBuffer(pcmFormat: voiceSink, frameCapacity: 4800) {
-            gap.frameLength = 4800
-            memset(gap.floatChannelData![0], 0, 4800 * 4)
+        if let gap = AVAudioPCMBuffer(pcmFormat: voiceSink, frameCapacity: 960) {
+            gap.frameLength = 960
+            memset(gap.floatChannelData![0], 0, 960 * 4)
             play(gap) { self.spoken(turn) }
         } else {
             spoken(turn)
@@ -509,7 +517,7 @@ final class VoiceMouth: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendab
 
     func speechSynthesizer(_ s: AVSpeechSynthesizer, didFinish u: AVSpeechUtterance) {
         // Some voices never send the empty buffer that marks the end.
-        queue.asyncAfter(deadline: .now() + 0.15) {
+        queue.asyncAfter(deadline: .now() + 0.04) {
             if self.now === u { self.end(self.piece, self.turn) }
         }
     }
@@ -681,14 +689,25 @@ private final class GlideVoiceHost {
     private func openMic(_ live: Bool, _ e: UInt64) -> String? {
         closeMic()
         if !hasAudioInputDevice() { return "No microphone connected." }
+        if live {
+            let first = tryOpenMic(useVoiceProcessing: true, e: e)
+            if first != "" { return first }
+        }
+        return tryOpenMic(useVoiceProcessing: false, e: e)
+    }
+
+    /// Returns `nil` on success, `""` if caller should retry without voice processing,
+    /// or a user-facing error message when the device itself is missing.
+    private func tryOpenMic(useVoiceProcessing: Bool, e: UInt64) -> String? {
         let engine = AVAudioEngine()
         let player = AVAudioPlayerNode()
         var cancelled = false
         var bad = false
         if objcTry({
             let mic = engine.inputNode
-            if live {
-                // Apple's voice processing removes what this Mac plays.
+            if useVoiceProcessing {
+                // Apple's voice processing removes what this Mac plays, but fails on
+                // some output/input combinations, so callers fall back without it.
                 do {
                     try mic.setVoiceProcessingEnabled(true)
                     cancelled = true
@@ -704,19 +723,23 @@ private final class GlideVoiceHost {
                 bad = true
                 return
             }
-            mic.installTap(onBus: 0, bufferSize: AVAudioFrameCount(format.sampleRate * 0.02), format: format) { [weak self] buffer, _ in
+            mic.installTap(onBus: 0, bufferSize: AVAudioFrameCount(max(512, format.sampleRate * 0.02)), format: nil) { [weak self] buffer, _ in
                 self?.heard(buffer, e)
             }
             engine.prepare()
         }) != nil {
-            return "Could not start the microphone."
+            _ = objcTry { engine.stop() }
+            return useVoiceProcessing ? "" : "Could not start the microphone."
         }
         if bad { return "No microphone connected." }
         do {
             try engine.start()
         } catch {
-            _ = objcTry { engine.inputNode.removeTap(onBus: 0) }
-            return "Could not start the microphone."
+            _ = objcTry {
+                engine.inputNode.removeTap(onBus: 0)
+                engine.stop()
+            }
+            return useVoiceProcessing ? "" : "Could not start the microphone."
         }
         self.engine = engine
         self.player = player
